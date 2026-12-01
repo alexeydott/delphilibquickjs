@@ -38,7 +38,7 @@ ENGINE_SOURCES = ["quickjs.c", "cutils.c", "dtoa.c", "libregexp.c", "libunicode.
 
 ENGINE_DEFS = [
     "-D_GNU_SOURCE", "-DQJS_NO_ATOMICS",
-    "-DCONFIG_JSX", "-DCONFIG_DEBUGGER",
+    "-DCONFIG_JSX", "-DCONFIG_DEBUGGER", "-DCONFIG_STORAGE", "-DQUICKJS_PASCAL",
 ]
 
 COMMON_CFLAGS = [
@@ -283,7 +283,8 @@ def verify(dest: Path, arch: str, cc: Path, mode: str) -> list[str]:
 
 def collect_inputs() -> list[dict]:
     files = sorted({*(VENDOR / src for src in ENGINE_SOURCES), VENDOR / "VERSION",
-                    *VENDOR.glob("*.h"), *PORT.glob("*.c"), *PORT.glob("*.h")})
+                    *VENDOR.glob("*.h"), *(VENDOR / "storage").rglob("*.h"),
+                    VENDOR / "storage/quickjs-storage.c", *PORT.glob("*.c"), *PORT.glob("*.h")})
     return [{"path": str(p.relative_to(ROOT)).replace("\\", "/"), "sha256": sha256(p)}
             for p in files if p.is_file()]
 

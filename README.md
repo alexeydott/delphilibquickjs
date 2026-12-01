@@ -5,7 +5,7 @@ provides reference-counted interfaces for evaluating JavaScript, registering hos
 functions, exposing Delphi objects through RTTI and debugging scripts. The engine
 is linked statically into the executable. The engine is based on Bellard QuickJS
 2026-06-04. The [QuickJS fork](https://github.com/alexeydott/quickjs/tree/delphi)
-carries the embedding and debugging extensions and the native JSX parser
+carries the embedding and debugging extensions and the native JSX parser and optional Storage module
 adapted from [quickjspp](https://github.com/c-smile/quickjspp).
 Each DelphiLIBQuickJS commit pins its exact engine revision in Git.
 
@@ -283,6 +283,71 @@ from a JSON document, agree on its decimal string representation with the sender
 Id := (Ctx as IJSBigIntFactory).NewBigUInt64(High(UInt64));
 Ctx.SetGlobalProperty('id', Id);
 Writeln(Ctx.Eval('id.toString()').AsString);  // 18446744073709551615
+```
+
+## DyBase object storage
+
+Build the optional backend with the Visual Studio C++ x86/x64 build tools and
+a Windows SDK. Deploy the matching `lib/win32/dybase.dll` or `lib/win64/dybase.dll`
+beside the application executable. The DLL includes its C++ runtime. Applications
+using only the other QuickJS interfaces can ship just their EXE.
+
+```powershell
+python scripts/build_storage.py
+python scripts/test.py --skip-build -k storage
+```
+
+Enable file access explicitly for each trusted context.
+
+```pascal
+(ctx as IJSStorage).Install;
+ctx.EvalModule('import * as s from "storage"; globalThis.openDatabase = s.open;');
+```
+
+`openDatabase(path, allowWrite = true)` returns a database handle or `null`
+when the file cannot be opened. A writer exclusively owns its file. Multiple
+readers can open a clean database. The context owns its open handles. A new
+database has `root === null`. Assign an object or array to `root`, then use
+ordinary JavaScript properties to edit it. Shared references and cycles retain
+their identity. Child records load as accessed. Globally named classes recover
+their prototype when the constructor is visible in the reading context.
+
+`db.createIndex(type, unique = true)` creates a B-tree with `integer`, `long`
+(signed 64-bit BigInt), `float`, `string`, or `date` keys. Keep the index in the
+root graph to reopen it. `set(key, obj, replace = false)` reports success.
+`get(key)` returns an object or `null` for a unique index and an array for a
+non-unique index. `delete(key, obj)` accepts an omitted object on a unique index.
+`clear()`, `length`, `type`, `unique` and `for...of` are available.
+`select(min, max, ascending = true, includeMin = true, includeMax = true)`
+iterates a snapshot of matching record IDs. Pass `null` for an open boundary.
+
+The storage format covers enumerable own string-keyed data properties, array
+elements, booleans, numbers, signed 64-bit BigInts, representable dates and
+ArrayBuffers. Functions and enumerable accessors raise a script exception on
+commit. Array holes reopen as `undefined`. Legacy quickjspp files encode a
+zero-length string field as `null`. New records distinguish empty strings,
+`undefined` and `null`.
+
+`db.commit()` persists pending edits synchronously and reports errors. A
+collection requests a checkpoint at the next successful outer evaluation, call
+or job boundary. `IJSRuntime.RunGC` also checkpoints idle contexts. `db.close()`
+commits edits and detaches materialized objects. Index operations and iterators
+require an open database. Context teardown attempts a final commit and rolls
+back a database if that attempt fails. Use explicit `commit()` or `close()` when
+the application needs to observe a write failure. Keep database files under
+application control. Storage uses the native DyBase file reader.
+
+The optional backend uses the DyBase variant shipped by quickjspp at
+`aef8e4e763915c7d3a4046b8047124480c6416e6`. The original Garret 0.21 release
+uses a three-argument `dybase_open` and different field type codes. Build its
+standalone reference DLLs from the original archive with the command below.
+The script verifies the ZIP SHA-256, compiles the five source files and runs an
+indexed write and reopen in separate native processes on each architecture.
+The DLLs are written to `build/dybase-021/{win32,win64}/dybasedll.dll`.
+[DyBase 0.21 source archive](http://www.garret.ru/dybase-021.zip)
+
+```powershell
+python scripts/build_storage.py --reference-archive build/dybase-021.zip
 ```
 
 ## JSON modules

@@ -254,6 +254,14 @@ procedure JS_FreeRuntime(rt: PJSRuntime); cdecl; external name JS_SYM_PREFIX + '
 function JS_NewContext(rt: PJSRuntime): PJSContext; cdecl; external name JS_SYM_PREFIX + 'JS_NewContext';
 /// <summary>Releases the caller's native context reference.</summary>
 procedure JS_FreeContext(ctx: PJSContext); cdecl; external name JS_SYM_PREFIX + 'JS_FreeContext';
+/// <summary>Resolves a C ABI export from a host-owned optional DyBase module.</summary>
+type TJSStorageLookup = function(Module: NativeUInt; Symbol: PAnsiChar): Pointer; cdecl;
+/// <summary>Validates and binds the optional storage backend. Serialize first-time binding across runtimes.</summary>
+function JS_BindStorageBackend(Module: NativeUInt; Lookup: TJSStorageLookup): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_BindStorageBackend';
+/// <summary>Registers the storage ES module in a single native context.</summary>
+function JS_InstallStorage(ctx: PJSContext): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_InstallStorage';
+/// <summary>Flushes storage after a collection or commits and closes every file when Closing is one. A negative result sets a JS exception.</summary>
+function JS_StorageCheckpoint(ctx: PJSContext; Closing: Integer): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_StorageCheckpoint';
 /// <summary>Sets the maximum number of bytes the runtime allocator may use.</summary>
 procedure JS_SetMemoryLimit(rt: PJSRuntime; limit: NativeUInt); cdecl; external name JS_SYM_PREFIX + 'JS_SetMemoryLimit';
 /// <summary>Records the current thread's stack top for runtime stack-limit checks.</summary>

@@ -46,6 +46,22 @@ the procedure that created the service has returned.
 inside QuickJS. Both native JSX and an htm tagged template are exercised. The component tree is rendered to an HTML string and
 checked by the program.
 
+## storage
+
+The storage example keeps a visit count in a DyBase string index. Build the
+engine and optional DLL from the repository root, then compile the Delphi
+example. Run it twice to see the count advance across process restarts.
+
+```powershell
+python scripts/build.py -a win64
+python scripts/build_storage.py -a win64
+cd examples/storage
+dcc64 -B -Q -U..\..\src storage.dpr
+Copy-Item ..\..\lib\win64\dybase.dll .
+.\storage.exe "$env:TEMP\quickjs-customers.dbs"
+.\storage.exe "$env:TEMP\quickjs-customers.dbs"
+```
+
 ## persistence
 
 `dayjs` (MIT) formats dates while the whole JS object graph is serialised by

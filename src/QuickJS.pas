@@ -194,6 +194,13 @@ type
     function TryGetUInt64(out Value: UInt64): Boolean;
   end;
 
+  /// <summary>Optional file-backed DyBase storage for trusted scripts in this context.</summary>
+  IJSStorage = interface(IUnknown)
+    ['{7F737BF8-9407-4B8D-9F7C-636637D14847}']
+    /// <summary>Loads dybase.dll beside the executable and enables import from "storage". Repeated calls are safe.</summary>
+    procedure Install;
+  end;
+
   /// <summary>Installs the runtime's attribute-aware ES module loader from this context.</summary>
   IJSModules = interface(IUnknown)
     ['{0A25E21B-4C1C-4DB9-8993-5552B92D33DA}']
@@ -674,7 +681,7 @@ type
   end;
 
   TManagedContext = class(TWeakTarget, IJSContext, IJSPromiseContext, IJSJson,
-    IJSBinary, IJSBigIntFactory, IJSModules, IJSRejectionEvents)
+    IJSBinary, IJSBigIntFactory, IJSModules, IJSRejectionEvents, IJSStorage)
   private
     FNative: TJSContext;
     FNativeOwner: IJSNativeContext;
@@ -684,6 +691,7 @@ type
     FDeliveryClosed, FChannelRegistered: Boolean;
     FRejections: TQueue<TRejectionEntry>;
     FDroppedRejections: UInt64;
+    procedure Install;
     procedure ReplaceRejectionQueue(Capacity: Integer);
     procedure TrackRejections(Capacity: Integer);
     function TryReadRejection(out Promise, Reason: IJSValue; out Handled: Boolean): Boolean;
@@ -1366,6 +1374,44 @@ end;
 function TManagedBigInt.TryGetUInt64(out Value: UInt64): Boolean;
 begin
   Result := ReadBits(True, Value);
+end;
+
+var
+  StorageLoaderLock: TObject;
+  StorageLibrary: HMODULE;
+
+function StorageExport(Module: NativeUInt; Symbol: PAnsiChar): Pointer; cdecl;
+begin
+  Result := GetProcAddress(Module, Symbol);
+end;
+
+procedure TManagedContext.Install;
+const
+  LoadLibrarySearchSystem32 = $00000800;
+var
+  guard: TEngineGuard;
+  module: HMODULE;
+  path: string;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  TMonitor.Enter(StorageLoaderLock);
+  try
+    if StorageLibrary = 0 then
+    begin
+      path := ExtractFilePath(ParamStr(0)) + 'dybase.dll';
+      module := LoadLibraryEx(PChar(path), 0, LoadLibrarySearchSystem32);
+      if module = 0 then RaiseLastOSError;
+      if JS_BindStorageBackend(module, StorageExport) < 0 then
+      begin
+        FreeLibrary(module);
+        raise EQuickJS.Create('Incompatible QuickJS Storage backend: ' + path);
+      end;
+      StorageLibrary := module;
+    end;
+  finally
+    TMonitor.Exit(StorageLoaderLock);
+  end;
+  if JS_InstallStorage(FNative.Handle) < 0 then FNative.CheckPending('storage');
 end;
 
 procedure TManagedContext.SetResourceLoader(const Loader: TJSResourceLoader);
@@ -2418,5 +2464,12 @@ procedure TManagedPlatform.SetFatalHandler(const Handler: TQJSFatalEvent);
 begin
   SetPortFatal(Handler);
 end;
+
+initialization
+  StorageLoaderLock := TObject.Create;
+
+finalization
+  StorageLoaderLock.Free;
+  if StorageLibrary <> 0 then FreeLibrary(StorageLibrary);
 
 end.

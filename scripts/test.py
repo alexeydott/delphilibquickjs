@@ -26,6 +26,7 @@ import argparse
 import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -45,6 +46,7 @@ DCC_ROOTS = [
 DCC_NAMES = {"win32": "dcc32.exe", "win64": "dcc64.exe"}
 
 SUITES = {
+    "storage": ROOT / "tests" / "storage" / "qjs_storage.dpr",
     "fuzz": ROOT / "tests" / "fuzz" / "qjs_fuzz.dpr",
     "heap": ROOT / "tests" / "heap" / "qjs_heap.dpr",
     "smoke": ROOT / "tests" / "smoke" / "qjs_smoke.dpr",
@@ -149,7 +151,8 @@ def check_fuzz(text: str, code: int) -> bool:
     return code == 0 and "FUZZ CHECK PASSED" in text
 
 
-CHECKS = {"smoke": check_smoke, "dunitx": check_dunitx, "heap": check_heap, "fuzz": check_fuzz}
+CHECKS = {"storage": lambda text, code: code == 0 and "STORAGE CHECK PASSED" in text,
+          "smoke": check_smoke, "dunitx": check_dunitx, "heap": check_heap, "fuzz": check_fuzz}
 
 
 def run_suite(arch: str, name: str, dcc: Path) -> bool:
@@ -159,6 +162,12 @@ def run_suite(arch: str, name: str, dcc: Path) -> bool:
     if not compile_project(arch, dcc, dpr, outdir):
         print(f"{arch} {name}: COMPILATION FAILED")
         return False
+    if name == "storage":
+        backend = ROOT / "lib" / arch / "dybase.dll"
+        if not backend.is_file():
+            print(f"Missing {backend}; run scripts/build_storage.py -a {arch}")
+            return False
+        shutil.copy2(backend, outdir / "dybase.dll")
     exe = outdir / (dpr.stem + ".exe")
     if not exe.is_file():
         print(f"{arch} {name}: {exe.name} was not produced")
@@ -203,7 +212,7 @@ def main() -> int:
             die(f"unknown arch {arch} (expected win32 or win64)")
     for suite in suites:
         if suite not in SUITES:
-            die(f"unknown suite {suite} (expected smoke, dunitx, heap or fuzz)")
+            die(f"unknown suite {suite} (expected smoke, dunitx, heap, fuzz or storage)")
 
     if not args.skip_build:
         if not build_engine(args):

@@ -831,8 +831,13 @@ begin
 end;
 
 procedure TJSRuntime.RunGC;
+var
+  ctx: TJSContext;
 begin
   JS_RunGC(Handle);
+  for ctx in FContexts do
+    if not ctx.GetRunning and (JS_StorageCheckpoint(ctx.Handle, 0) < 0) then
+      ctx.CheckPending('storage');
 end;
 
 function TJSRuntime.GetRunningJobs: Boolean;
@@ -873,6 +878,8 @@ begin
           qjs_free_value(ctx, JS_GetException(ctx));
           raise EQuickJSScript.CreateScript('exception in a promise job', 'job', '');
         end;
+        if (jobContext <> nil) and (jobContext.FRunning = 1) and
+           (JS_StorageCheckpoint(ctx, 0) < 0) then jobContext.CheckPending('storage');
         Inc(Result);
       finally
         if jobContext <> nil then
@@ -1050,6 +1057,8 @@ begin
   begin
     JS_SetContextOpaque(FHandle, nil);
     JS_CancelPendingJobs(FHandle);
+    if JS_StorageCheckpoint(FHandle, 1) < 0 then
+      qjs_free_value(FHandle, JS_GetException(FHandle));
     JS_FreeContext(FHandle);
   end;
   FHandle := nil;
@@ -1202,6 +1211,11 @@ begin
     Result := TJSValue.Wrap(JS_EvalFunction(FHandle, qjs_dup_value(FHandle, Fun.Raw)));
     if Result.IsException then
       CheckPending('compiled');
+    if (FRunning = 1) and (JS_StorageCheckpoint(FHandle, 0) < 0) then
+    begin
+      FreeValue(Result);
+      CheckPending('storage');
+    end;
   finally
     LeaveRun;
   end;
@@ -1221,6 +1235,11 @@ begin
       PAnsiChar(name), EvalFlags));
     if Result.IsException then
       CheckPending(FileName);
+    if (FRunning = 1) and (JS_StorageCheckpoint(FHandle, 0) < 0) then
+    begin
+      FreeValue(Result);
+      CheckPending('storage');
+    end;
   finally
     LeaveRun;
   end;
@@ -1379,6 +1398,11 @@ begin
         Length(raw), @raw[0]));
     if Result.IsException then
       CheckPending;
+    if (FRunning = 1) and (JS_StorageCheckpoint(FHandle, 0) < 0) then
+    begin
+      FreeValue(Result);
+      CheckPending('storage');
+    end;
   finally
     LeaveRun;
   end;
