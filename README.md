@@ -14,8 +14,9 @@ Each DelphiLIBQuickJS commit pins its exact engine revision in Git.
 ### Prebuilt Windows objects
 
 The checkout includes prebuilt `quickjs2.o` and `qjs_port.o` for both Windows
-targets. To use the ZIP from the [coff-7e52e96 release](https://github.com/alexeydott/delphilibquickjs/releases/tag/coff-7e52e96),
-extract it into the DelphiLIBQuickJS root and preserve the archive's `lib/` paths.
+targets. Download the ZIP from the
+[first_public_version release](https://github.com/alexeydott/delphilibquickjs/releases/tag/first_public_version),
+then extract it into the DelphiLIBQuickJS root and preserve the archive's `lib/` paths.
 
 - Win32 uses `lib/win32/quickjs2.o` and `lib/win32/qjs_port.o`.
 - Win64 uses `lib/win64/quickjs2.o` and `lib/win64/qjs_port.o`.
