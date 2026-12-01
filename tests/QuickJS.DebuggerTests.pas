@@ -31,6 +31,7 @@ type
     [TearDown] procedure ReleaseContext;
     [Test] procedure ExactBreakpointsStopBeforeBothStatementsOnOneLine;
     [Test] procedure DebuggerStatementInOptimizedFunctionPreservesLegacyLines;
+    [Test] procedure DisablingAtBreakpointSuppressesPauseAndSubsequentHooks;
     [Test] procedure StepOverStopsBeforeSecondStatementOnTheSameLine;
     [Test] procedure DebuggerStatementInspectsAndChangesBothLiveFrames;
     [Test] procedure AssignmentToCapturedConstRaisesTypeError;
@@ -42,7 +43,8 @@ type
     [Test] procedure StackIndicesIncludeNativeFrames;
     [Test] procedure LiveInspectionRejectsForeignThreadAndExpiredStop;
     [Test] procedure CallbackCanReleaseDebuggerAndContextAndReattach;
-    [Test] procedure SerializedDataRejectsEarlierVersionAndReaderRecovers;
+    [Test] procedure ReadsDataWrittenBeforeDebuggerBytecodeChange;
+    [Test] procedure UnknownSerializedVersionFailsAndReaderRecovers;
   end;
 
 implementation
@@ -921,20 +923,71 @@ begin
   Assert.AreEqual(2, Stops);
 end;
 
-procedure TQuickJSDebuggerTests.SerializedDataRejectsEarlierVersionAndReaderRecovers;
-const
-  LegacyVersion = 5;
+procedure TQuickJSDebuggerTests.DisablingAtBreakpointSuppressesPauseAndSubsequentHooks;
 var
-  Data, EarlierFormat: TBytes;
+  Code: IJSValue;
+  DisabledHits, BreakpointHits, Stops: Integer;
+begin
+  DisabledHits := 0;
+  BreakpointHits := 0;
+  Stops := 0;
+  Code := FContext.Compile(StringReplace(PositionsJS, 'return value;',
+    'debugger; return value;', []), 'toggle.js');
+  FLegacy.AddBreakpoint('toggle.js', 3);
+  FLegacy.PauseTimeout := 5;
+  FLegacy.PauseOnBreakpoint := True;
+  FLegacy.OnLine :=
+    procedure(const Sender: IJSDebugger; const FileName: string; Line: Integer; PC: Pointer)
+    begin
+      if not Sender.Enabled then
+        Inc(DisabledHits)
+      else if (FileName = 'toggle.js') and (Line = 3) then
+      begin
+        Inc(BreakpointHits);
+        if BreakpointHits = 1 then Sender.Disable;
+      end;
+    end;
+  WatchStops(procedure(const Sender: IJSDebuggerEx; const Stop: TJSDebugStop)
+    begin
+      Inc(Stops);
+    end);
+  Assert.AreEqual(10, FContext.EvalCompiled(Code).AsInteger);
+  Assert.IsFalse(FLegacy.Enabled);
+  Assert.IsFalse(FLegacy.PausedByTimeout, 'A disabled breakpoint still paused');
+  Assert.AreEqual(10, FContext.EvalCompiled(Code).AsInteger);
+  Assert.AreEqual(0, DisabledHits, 'Legacy line hook ran while disabled');
+  Assert.AreEqual(0, Stops);
+  FLegacy.PauseOnBreakpoint := False;
+  FLegacy.Enable;
+  Assert.AreEqual(10, FContext.EvalCompiled(Code).AsInteger);
+  Assert.AreEqual(2, BreakpointHits, 'Previously compiled code should resume sending line events');
+  Assert.AreEqual(1, Stops);
+end;
+
+procedure TQuickJSDebuggerTests.ReadsDataWrittenBeforeDebuggerBytecodeChange;
+var
+  Data: TBytes;
+begin
+  // Serialized by c65af5f6 from ({item:"old",values:[42,null]}).
+  Data := TBytes.Create($05,$02,$08,$69,$74,$65,$6D,$0C,$76,$61,$6C,
+    $75,$65,$73,$08,$02,$02,$07,$06,$6F,$6C,$64,$04,$09,$02,$05,$54,$01);
+  FContext.SetGlobalProperty('restored', FContext.Deserialize(Data));
+  Assert.AreEqual('{"item":"old","values":[42,null]}',
+    FContext.Eval('JSON.stringify(restored)').AsString);
+end;
+
+procedure TQuickJSDebuggerTests.UnknownSerializedVersionFailsAndReaderRecovers;
+var
+  Data, UnknownFormat: TBytes;
   ErrorText: string;
 begin
   Data := FContext.Serialize(FContext.NewInteger(42));
   Assert.IsTrue(Length(Data) > 1);
-  EarlierFormat := Copy(Data);
-  EarlierFormat[0] := LegacyVersion;
+  UnknownFormat := Copy(Data);
+  UnknownFormat[0] := $FF;
 
   try
-    FContext.Deserialize(EarlierFormat);
+    FContext.Deserialize(UnknownFormat);
   except
     on E: EQuickJSScript do ErrorText := E.Message;
   end;

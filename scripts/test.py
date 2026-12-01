@@ -3,7 +3,7 @@
 
 End-to-end check of the binding, standard library only:
 
-    .venv/Scripts/python scripts/test.py              # everything
+    .venv/Scripts/python scripts/test.py              # four default suites
     .venv/Scripts/python scripts/test.py -a win64     # one target
     .venv/Scripts/python scripts/test.py --skip-build # reuse lib/
     .venv/Scripts/python scripts/test.py -k smoke     # one suite
@@ -15,6 +15,8 @@ architecture compile and run
   * tests/dunitx/qjs_tests.dpr  - DUnitX fixtures over the public API
   * tests/heap/qjs_heap.dpr     - live heap checks in a separate process
   * tests/fuzz/qjs_fuzz.dpr     - seeded API and guarded allocation checks
+  * tests/storage/qjs_storage.dpr - optional DyBase and debugger integration
+    (run scripts/build_storage.py first and select storage with -k)
 
 Executables and .dcu files go to build/test/<arch>/, so the source tree
 stays clean.  The exit status is 0 only when every suite passed.

@@ -95,6 +95,43 @@ begin
   ctx.Eval('let db=Storage.open(path,false); check(db.root.count===8 && !("invalid" in db.root),"rollback"); db.close();');
 end;
 
+procedure CheckDebuggerEditPersists(const FileName: string);
+var
+  ctx, reader: IJSContext;
+  debugger: IJSDebugger;
+  inspector: IJSDebuggerEx;
+  stops, original, edited, resultValue: Integer;
+begin
+  ctx := NewContext(FileName);
+  debugger := QuickJSFactory.NewDebugger(ctx);
+  if not Supports(debugger, IJSDebuggerEx, inspector) then
+    raise Exception.Create('Missing IJSDebuggerEx');
+  stops := 0;
+  original := -1;
+  edited := -1;
+  inspector.OnStop :=
+    procedure(const Sender: IJSDebuggerEx; const Stop: TJSDebugStop)
+    begin
+      Inc(stops);
+      original := Sender.EvaluateInFrame(Stop.Id, 0, 'record.count').AsInteger;
+      edited := Sender.EvaluateInFrame(Stop.Id, 0, 'record.count = 40').AsInteger;
+    end;
+  try
+    debugger.Enable;
+    resultValue := ctx.Eval('function edit(){const db=Storage.open(path);' +
+      'const record=db.root; debugger; const result=record.count+=2;' +
+      'db.commit(); db.close(); return result;} edit();', 'storage-debugger.js').AsInteger;
+  finally
+    inspector.OnStop := nil;
+  end;
+  if (stops <> 1) or (original <> 8) or (edited <> 40) or (resultValue <> 42) then
+    raise Exception.CreateFmt('Debugger edit: stops=%d, before=%d, edited=%d, resumed=%d',
+      [stops, original, edited, resultValue]);
+  reader := NewContext(FileName);
+  reader.Eval('const db=Storage.open(path,false);' +
+    'check(db.root.count===42,"debugger edit persisted"); db.close();');
+end;
+
 procedure RunWorker;
 var
   path: string;
@@ -106,6 +143,7 @@ begin
     CheckIndexes(path);
     LeaveInvalidEdit(path);
     VerifyRollback(path);
+    CheckDebuggerEditPersists(path);
   finally
     if TFile.Exists(path) then TFile.Delete(path);
     if TFile.Exists(path + '.other') then TFile.Delete(path + '.other');

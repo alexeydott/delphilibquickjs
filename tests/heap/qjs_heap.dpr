@@ -55,6 +55,7 @@ procedure Cycle;
 var
   ctx: IJSContext;
   dbg: IJSDebugger;
+  inspector: IJSDebuggerEx;
   model: IModel;
 begin
   ctx := QuickJSFactory.NewContext;
@@ -65,11 +66,18 @@ begin
   DeliveryCycle(ctx);
   dbg := QuickJSFactory.NewDebugger(ctx);
   dbg.Enable;
+  inspector := dbg as IJSDebuggerEx;
+  inspector.OnStop :=
+    procedure(const Sender: IJSDebuggerEx; const Stop: TJSDebugStop)
+    begin
+      Sender.EvaluateInFrame(Stop.Id, 0, '++answer');
+    end;
   model := TModel.Create;
   QuickJSFactory.Rtti.Expose(ctx, model, 'model');
   model := nil;
-  if ctx.Eval('globalThis.a = new ArrayBuffer(65536); model.Answer()').AsInteger <> 42 then
-    raise Exception.Create('RTTI call failed');
+  if ctx.Eval('globalThis.a = new ArrayBuffer(65536);' +
+    'function run(){let answer=model.Answer(); debugger; return answer;} run();').AsInteger <> 43 then
+    raise Exception.Create('RTTI call or debugger watch failed');
 end;
 
 procedure AttachAndRelease(const Context: IJSContext);

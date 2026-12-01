@@ -415,7 +415,7 @@ type
     ['{AAD06461-5DC6-4D8A-A41A-A1553ED98BBA}']
     /// <summary>Enables line recording for subsequently compiled code.</summary>
     procedure Enable;
-    /// <summary>Disables line recording.</summary>
+    /// <summary>Suppresses line and statement events until Enable. Calling Disable from OnLine also cancels that visit's automatic breakpoint pause.</summary>
     procedure Disable;
     /// <summary>Removes all breakpoints.</summary>
     procedure ClearBreakpoints;

@@ -1,22 +1,17 @@
 /// <summary>
-///   Debugger for the QuickJS engine: per-line hook, breakpoints, stack
-///   trace and variable inspection.
+///   Provides QuickJS source maps, line and statement events, breakpoints,
+///   stack inspection and live evaluation in a selected frame.
 /// </summary>
 /// <remarks>
-///   The vendored engine is built with CONFIG_DEBUGGER.  While the debugger is
-///   enabled every compiled script keeps OP_line_num bytecode and calls the
-///   handler installed here on each executed line.  Because the bytecode is
-///   emitted at compile time, Enable must be called *before* the script is
-///   compiled (Eval/Compile) to see its lines.
+///   The vendored engine is built with CONFIG_DEBUGGER. Enable the debugger
+///   before Eval or Compile to capture executable positions and lexical scopes.
+///   The engine reports line changes and visits to instrumented statements.
+///   Disable suppresses further events, including in scripts already running.
 ///
-///   The engine does not stop on its own, but the hook runs on the thread that
-///   executes the script, so the debugger can block there: a breakpoint with
-///   PauseOnBreakpoint, or an explicit Pause call from OnLine, suspends
-///   execution until Resume is called from another thread (or the pause times
-///   out).  While paused the script is still on the C stack, so
-///   StackTrace/Locals/Closures describe the current stop.  Abort requests a
-///   one-shot stop at the next interrupt check, which reaches the running
-///   script even while it is paused.
+///   Hooks run on the thread executing the script. A matching line breakpoint
+///   with PauseOnBreakpoint, or an explicit Pause from OnLine, suspends that
+///   thread until another thread resumes it or the timeout expires. Abort
+///   wakes a paused script and interrupts its active run at the next check.
 ///
 ///   One debugger may be attached to a context at a time.  The debugger
 ///   detaches itself when the context is destroyed first, so either order of
@@ -113,7 +108,7 @@ type
     destructor Destroy; override;
     /// <summary>Enables line information for code compiled subsequently and installs the debugger interrupt callback.</summary>
     procedure Enable;
-    /// <summary>Stops collecting line information and removes this debugger’s interrupt callback.</summary>
+    /// <summary>Suppresses subsequent debug events and automatic breakpoint pauses until Enable, including for previously compiled code.</summary>
     procedure Disable;
     /// <summary>Registers a source line. A matching line pauses automatically only when PauseOnBreakpoint is enabled.</summary>
     procedure AddBreakpoint(const FileName: string; Line: Integer);
@@ -394,7 +389,7 @@ begin
   Result := BreakpointHit;
   if Assigned(FOnLine) then
     FOnLine(Self, FileName, Line, PC);
-  if Result and FPauseOnBreakpoint then
+  if FEnabled and Result and FPauseOnBreakpoint then
     if FPauseTimeout = 0 then
       Pause(QJS_WAIT_FOREVER)
     else

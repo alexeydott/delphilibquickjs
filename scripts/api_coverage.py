@@ -9,8 +9,8 @@ import re
 
 ROOT = Path(__file__).resolve().parent.parent
 UNITS = ("QuickJS.pas", "QuickJS.Types.pas")
-TESTS = ("QuickJS.InterfaceTests.pas", "QuickJS.ThreadTests.pas", "heap/qjs_heap.dpr",
-         "fuzz/qjs_fuzz.dpr")
+TESTS = ("QuickJS.InterfaceTests.pas", "QuickJS.ThreadTests.pas", "QuickJS.DebuggerTests.pas",
+         "heap/qjs_heap.dpr", "fuzz/qjs_fuzz.dpr", "storage/qjs_storage.dpr")
 
 
 def source(path: Path) -> str:

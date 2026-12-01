@@ -439,9 +439,10 @@ own ID, even if the same name is used again. Deserializing compiled code gets
 a new ID. An already instrumented compiled value publishes its map on
 `EvalCompiled` if the debugger attachment has changed.
 
-The new statement instructions use QuickJS bytecode format version 6. The
-reader rejects version 5. Recompile existing bytecode from source with the
-same engine build that will execute it.
+The debugger's statement instructions use QuickJS bytecode format version 6.
+Recompile version 5 executable bytecode from source with the engine build that
+will execute it. For plain data, `IJSContext.Deserialize` can read both
+versions 5 and 6. `IJSContext.Serialize` writes version 6.
 
 `AddBreakpoint` binds an exact position in the map. Lines and columns start at
 one. Columns count UTF-16 code units, so a tab counts once, a Cyrillic letter
@@ -503,9 +504,15 @@ members, record fields, overloads and enum values in every Delphi unit in
 - **DUnitX** exercises the interfaces, RTTI, debugger, host callbacks, modules,
   promise jobs and serialization. Thread tests cover both independent runtimes
   and concurrent updates to one shared counter.
+- **Storage** opens a separate database on each of four workers. A debugger
+  watch edits a persistent record in a live frame. The script resumes and
+  commits, and a fresh context verifies the value on disk. Build both DyBase
+  DLLs with `scripts/build_storage.py` and include `storage` in the suite list
+  to run these checks.
 - **Heap** runs in a separate process. Four workers stay alive across both
   measurements. After warm-up they complete 256 independent runtime lifecycles
-  with RTTI, a debugger and a JS buffer, and perform 256 shared-context updates.
+  with an RTTI call, a live debugger assignment and a JS buffer, and perform
+  256 shared-context updates.
   A control allocation checks that the Delphi live-block counter responds. The
   measurement covers allocations tracked by the Delphi memory manager. Process
   RSS and third-party allocators are outside its scope.
