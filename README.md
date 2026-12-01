@@ -11,10 +11,21 @@ Each DelphiLIBQuickJS commit pins its exact engine revision in Git.
 
 ## Build
 
+### Prebuilt Windows objects
+
+The checkout includes prebuilt `quickjs2.o` and `qjs_port.o` for both Windows
+targets. To use the ZIP from the [coff-7e52e96 release](https://github.com/alexeydott/delphilibquickjs/releases/tag/coff-7e52e96),
+extract it into the DelphiLIBQuickJS root and preserve the archive's `lib/` paths.
+
+- Win32 uses `lib/win32/quickjs2.o` and `lib/win32/qjs_port.o`.
+- Win64 uses `lib/win64/quickjs2.o` and `lib/win64/qjs_port.o`.
+
+### Build from source
+
 Use Python 3.10 or later, MinGW-w64 GCC with 32-bit and 64-bit support, and Delphi
 with `dcc32.exe` and `dcc64.exe`. The GCC distributed with Strawberry Perl works
-for both targets. From a fresh checkout, create the local Python environment and
-build the engine objects before compiling any Delphi project:
+for both targets. To rebuild the engine objects, create the local Python
+environment and run the build script.
 
 ```powershell
 git submodule update --init --checkout -- vendor/quickjs
@@ -34,8 +45,8 @@ The toolchain, flags and input hashes are recorded in
 Run `python scripts/sync_vendor.py --check` to verify the pinned revision and a
 clean engine tree. Running the script without arguments initializes or restores
 the pin. `--offline` uses locally available Git objects. Cloning the parent with
-`--recurse-submodules` also initializes the engine. Generated objects are local
-build products. Use the same MinGW-w64 GCC and binutils versions to compare bytes.
+`--recurse-submodules` also initializes the engine. Use the same MinGW-w64 GCC
+and binutils versions to compare a rebuild with the checked-in objects.
 
 To integrate a release, start the fork's `delphi` branch at the tested pin and
 merge the desired Bellard commit. Reconcile the embedding hooks with the new
@@ -570,7 +581,7 @@ instructions.
 | `src/QuickJS.Internal.*` | C ABI declarations, Delphi host, context, debugger and RTTI implementation |
 | `ports/qjs_port.c`, `ports/qjs_port.h` | Interface between the patched engine and the Delphi host |
 | `vendor/quickjs/` | QuickJS Git submodule pinned by the parent commit |
-| `lib/win32/`, `lib/win64/` | Linkable engine and port objects for each architecture |
+| `lib/win32/`, `lib/win64/` | Linkable engine and port objects and the optional DyBASE DLL for each architecture |
 | `build/` | Intermediate files, test executables and build reports |
 
 The C99 engine and its C ABI adapters are partially linked into `quickjs2.o`. The
