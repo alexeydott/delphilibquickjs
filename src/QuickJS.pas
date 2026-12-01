@@ -662,14 +662,36 @@ type
   TManagedContext = class;
 
   TAccessMode = (amCall, amExecute, amCleanup);
-  // A local guard serializes native calls and restores an idle runtime on exit.
-  TEngineGuard = record
+  TEngineGuardState = record
   private
     FRuntime: TManagedRuntime;
     FKeep: IInterface;
+    FFloat: TQJSFloatingPointScope;
+    procedure Enter(Runtime: TManagedRuntime; Mode: TAccessMode; const Keep: IInterface);
+    procedure Leave;
+  end;
+
+  {$IF CompilerVersion < 34.0}
+  // Older compilers finalize interface fields automatically on scope exit.
+  TEngineGuardOwner = class(TInterfacedObject)
+    State: TEngineGuardState;
+    destructor Destroy; override;
+  end;
+  {$IFEND}
+
+  // A local guard serializes native calls and restores an idle runtime on exit.
+  TEngineGuard = record
+  private
+    {$IF CompilerVersion >= 34.0}
+    FState: TEngineGuardState;
+    {$ELSE}
+    FOwner: IInterface;
+    {$IFEND}
   public
+    {$IF CompilerVersion >= 34.0}
     class operator Initialize(out Guard: TEngineGuard);
     class operator Finalize(var Guard: TEngineGuard);
+    {$IFEND}
     procedure Enter(Runtime: TManagedRuntime; Mode: TAccessMode = amCall;
       const Keep: IInterface = nil);
   end;
@@ -780,7 +802,8 @@ type
     FPort: TDeliveryPort;
     FKeepPort: IInterface;
     FPumping, FPreferNative: Boolean;
-    FOwner, FActive: TThreadID;
+    FOwner: TThreadID;
+    FActive: Integer; // TInterlocked's 32-bit slot holds the bits of a Windows thread ID.
     FDepth: Integer;
     FShared: Boolean;
     constructor Create(Shared: Boolean);
@@ -975,36 +998,32 @@ type
     procedure SetFatalHandler(const Handler: TQJSFatalEvent);
   end;
 
-class operator TEngineGuard.Initialize(out Guard: TEngineGuard);
-begin
-  Guard.FRuntime := nil;
-end;
-
-procedure TEngineGuard.Enter(Runtime: TManagedRuntime; Mode: TAccessMode; const Keep: IInterface);
+procedure TEngineGuardState.Enter(Runtime: TManagedRuntime; Mode: TAccessMode; const Keep: IInterface);
 var
   thread: TThreadID;
 begin
   thread := GetCurrentThreadId;
   if Mode = amCall then
-    if (Runtime.FShared and (TInterlocked.CompareExchange(Runtime.FActive, 0, 0) <> thread)) or
+    if (Runtime.FShared and (TInterlocked.CompareExchange(Runtime.FActive, 0, 0) <> Integer(thread))) or
        (not Runtime.FShared and (Runtime.FOwner <> thread)) then
       raise EQuickJS.Create('QuickJS call outside its owning thread or shared Execute');
   TMonitor.Enter(Runtime);
   if Runtime.FDepth = 0 then
   begin
     Runtime.FNative.BindThread(thread);
-    TInterlocked.Exchange(Runtime.FActive, thread);
+    TInterlocked.Exchange(Runtime.FActive, Integer(thread));
   end;
   FKeep := Keep;
   Inc(Runtime.FDepth);
   FRuntime := Runtime;
+  if Mode = amExecute then FFloat.EnterHost else FFloat.EnterEngine;
 end;
 
-class operator TEngineGuard.Finalize(var Guard: TEngineGuard);
+procedure TEngineGuardState.Leave;
 var
   rt: TManagedRuntime;
 begin
-  rt := Guard.FRuntime;
+  rt := FRuntime;
   if rt = nil then Exit;
   Dec(rt.FDepth);
   if rt.FDepth = 0 then
@@ -1012,10 +1031,46 @@ begin
     TInterlocked.Exchange(rt.FActive, 0);
     rt.FNative.BindThread(0);
   end;
+  FFloat.Leave;
   TMonitor.Exit(rt);
 end;
 
+{$IF CompilerVersion >= 34.0}
+class operator TEngineGuard.Initialize(out Guard: TEngineGuard);
+begin
+  Guard.FState.FRuntime := nil;
+end;
+
+class operator TEngineGuard.Finalize(var Guard: TEngineGuard);
+begin
+  Guard.FState.Leave;
+end;
+{$ELSE}
+destructor TEngineGuardOwner.Destroy;
+begin
+  State.Leave;
+  inherited;
+end;
+{$IFEND}
+
+procedure TEngineGuard.Enter(Runtime: TManagedRuntime; Mode: TAccessMode; const Keep: IInterface);
+{$IF CompilerVersion < 34.0}
+var
+  Owner: TEngineGuardOwner;
+{$IFEND}
+begin
+  {$IF CompilerVersion >= 34.0}
+  FState.Enter(Runtime, Mode, Keep);
+  {$ELSE}
+  Owner := TEngineGuardOwner.Create;
+  FOwner := Owner;
+  Owner.State.Enter(Runtime, Mode, Keep);
+  {$IFEND}
+end;
+
 constructor TManagedRuntime.Create(Shared: Boolean);
+var
+  fp: TQJSFloatingPointScope;
 begin
   inherited Create;
   FOwner := GetCurrentThreadId;
@@ -1023,14 +1078,26 @@ begin
   FPort := TDeliveryPort.Create;
   FKeepPort := FPort;
   FContexts := TList<TManagedContext>.Create;
-  FNative := TJSRuntime.Create;
+  fp.EnterEngine;
+  try
+    FNative := TJSRuntime.Create;
+  finally
+    fp.Leave;
+  end;
   FNativeOwner := FNative;
 end;
 
 destructor TManagedRuntime.Destroy;
+var
+  fp: TQJSFloatingPointScope;
 begin
-  if FNative <> nil then FNative.BindThread(GetCurrentThreadId);
-  FNativeOwner := nil;
+  fp.EnterEngine;
+  try
+    if FNative <> nil then FNative.BindThread(GetCurrentThreadId);
+    FNativeOwner := nil;
+  finally
+    fp.Leave;
+  end;
   FContexts.Free;
   inherited;
 end;
@@ -1664,7 +1731,7 @@ begin
   Handled := False;
   Promise := nil;
   Reason := nil;
-  if (FRejections = nil) or FRejections.IsEmpty then Exit(False);
+  if (FRejections = nil) or (FRejections.Count = 0) then Exit(False);
   entry := FRejections.Dequeue;
   Promise := Own(TJSValue.Wrap(entry.Promise));
   Reason := Own(TJSValue.Wrap(JS_PromiseResult(FNative.Handle, entry.Promise)));
@@ -1875,10 +1942,16 @@ begin
   FNativeOwner := FNative;
   FNative.AcquireLifetime := PinUnknown;
   FNative.OnLine := procedure(Sender: TObject; const FileName: string; Line: Integer; PC: Pointer)
-    var handler: TJSLineEvent;
+    var handler: TJSLineEvent; fp: TQJSFloatingPointScope;
     begin
       handler := FOnLine;
-      if Assigned(handler) then handler(Self, FileName, Line, PC);
+      if not Assigned(handler) then Exit;
+      fp.EnterHost;
+      try
+        handler(Self, FileName, Line, PC);
+      finally
+        fp.Leave;
+      end;
     end;
   FNative.OnSource := procedure(SourceId: UInt64; const FileName: string;
     Points: PJSDebuggerPoint; Count: UInt32)
@@ -2473,6 +2546,7 @@ var
   source: TJSDebugSource;
   i: Integer;
   handler: TJSDebugSourceEvent;
+  fp: TQJSFloatingPointScope;
 begin
   source.Id := SourceId;
   source.FileName := FileName;
@@ -2490,7 +2564,12 @@ begin
   if Assigned(handler) then
   begin
     source.Positions := Copy(source.Positions);
-    handler(Self, source);
+    fp.EnterHost;
+    try
+      handler(Self, source);
+    finally
+      fp.Leave;
+    end;
   end;
 end;
 
@@ -2501,6 +2580,7 @@ var
   onPosition: TJSDebugPositionEvent;
   onStop: TJSDebugStopEvent;
   step: Boolean;
+  fp: TQJSFloatingPointScope;
 begin
   if FDispatchingPosition then Exit;
   onPosition := FOnPosition;
@@ -2519,7 +2599,16 @@ begin
   FDispatchingPosition := True;
   TInterlocked.Exchange(FStopThread, Integer(GetCurrentThreadId));
   try
-    step := Assigned(onPosition) and onPosition(Self, stop);
+    step := False;
+    if Assigned(onPosition) then
+    begin
+      fp.EnterHost;
+      try
+        step := onPosition(Self, stop);
+      finally
+        fp.Leave;
+      end;
+    end;
     if not Assigned(onStop) or (TInterlocked.CompareExchange(FStopThread, 0, 0) = 0) then Exit;
     if IsDebuggerStatement then
       stop.Reason := jdrDebuggerStatement
@@ -2529,7 +2618,12 @@ begin
       stop.Reason := jdrStep
     else
       Exit;
-    onStop(Self, stop);
+    fp.EnterHost;
+    try
+      onStop(Self, stop);
+    finally
+      fp.Leave;
+    end;
   finally
     TInterlocked.Exchange(FStopThread, 0);
     FDispatchingPosition := False;

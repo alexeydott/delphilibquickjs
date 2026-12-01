@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -205,6 +206,37 @@ def port_cmd(cc: Path, arch: str, out: Path, extra: list[str]) -> list[str]:
              "-c", str(PORT / "qjs_port.c"), "-o", str(out)])
 
 
+def export_coff_section_bases(obj: Path, cc: Path, verbose: bool) -> None:
+    """Give local COFF section relocation targets names understood by Tokyo's linker.
+
+    Tokyo can silently link a section-relative addend as an absolute address.
+    Apply objcopy to each GCC translation unit *before* ld -r combines the
+    sections. Keep COMDAT definitions private to the linker that selects them.
+    """
+    listing = subprocess.check_output([tool_for(cc, "objdump"), "-h", "-t", "-r", str(obj)],
+                                      text=True, env={**os.environ, "LC_ALL": "C"})
+    # GNU objdump -h prints the section's flags on the following line.
+    sections = {name: number for number, name, flags in re.findall(
+        r"^\s*(\d+)\s+(\S+)\s+[0-9a-fA-F]+\s+[^\r\n]+\r?\n[ \t]+([^\r\n]+)", listing, re.M)
+                if "LINK_ONCE" not in flags and "COMDAT" not in flags}
+    # Match true static section symbols at offset zero, with a section auxiliary
+    # record. Other static symbols, including locals beginning with '.', stay local.
+    section_symbols = set(re.findall(
+        r"\(ty\s+0\)\(scl\s+3\)\s+\(nx\s+1\)\s+0x0+\s+(\S+)\r?\nAUX scnlen ", listing))
+    targets = set(re.findall(r"^[0-9a-fA-F]+\s+\S+\s+(\S+)[ \t]*\r?$", listing, re.M))
+    if not sections or not section_symbols:
+        die(f"cannot read COFF section symbols from {obj}")
+    prefix = "__qjs_coff_"
+    if prefix in listing:
+        die(f"reserved COFF symbol prefix {prefix!r} already used in {obj}")
+    options = []
+    for name in sorted(targets & section_symbols & sections.keys()):
+        alias = f"{prefix}{obj.stem}_{sections[name]}"
+        options.extend(["--redefine-sym", f"{name}={alias}", "--globalize-symbol", alias])
+    if options:
+        run([tool_for(cc, "objcopy"), *options, str(obj)], verbose)
+
+
 def compile_target(cc: Path, arch: str, mode: str, out_root: Path,
                    extra: list[str], jobs: int, verbose: bool) -> Path:
     objdir = BUILD / arch
@@ -225,6 +257,9 @@ def compile_target(cc: Path, arch: str, mode: str, out_root: Path,
         futures = [pool.submit(run, cmd, verbose) for cmd in jobs_list]
         for fut in concurrent.futures.as_completed(futures):
             fut.result()
+
+    for obj in [*engine_objects, objdir / "qjs_port.o"]:
+        export_coff_section_bases(obj, cc, verbose)
 
     dest = out_root / arch
     dest.mkdir(parents=True, exist_ok=True)

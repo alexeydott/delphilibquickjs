@@ -552,6 +552,7 @@ var
   args: TArray<TJSValue>;
   i: Integer;
   r: TJSValue;
+  fp: TQJSFloatingPointScope;
 begin
   Result := qjs_undefined;
   // Two integer payloads preserve the native address on either architecture.
@@ -569,7 +570,12 @@ begin
     SetLength(args, argc);
     for i := 0 to argc - 1 do
       args[i] := ArgAt(argv, i);
-    r := cb(TJSValue.Wrap(this_val), args);
+    fp.EnterHost;
+    try
+      r := cb(TJSValue.Wrap(this_val), args);
+    finally
+      fp.Leave;
+    end;
     if not r.FAssigned then
       Result := qjs_undefined
     else
@@ -589,6 +595,7 @@ procedure QJSCallbackFinalizer(opaque: Pointer); cdecl;
 var
   slot: PQJSCallbackSlot;
   ctx: TJSContext;
+  fp: TQJSFloatingPointScope;
 begin
   slot := PQJSCallbackSlot(opaque);
   if slot = nil then
@@ -598,8 +605,13 @@ begin
   if ctx <> nil then
     ctx.ReleaseCallbackSlot(slot);
   try
-    slot^.Callback := nil;
-    slot^.Owner := nil;
+    fp.EnterHost;
+    try
+      slot^.Callback := nil;
+      slot^.Owner := nil;
+    finally
+      fp.Leave;
+    end;
   except
     // this runs inside the collector: a host destructor that raises here has
     // nowhere to go, so the slot is reclaimed regardless
@@ -617,6 +629,7 @@ var
   kind: Integer;
   text: UTF8String;
   moduleValue: JSValue;
+  fp: TQJSFloatingPointScope;
 begin
   Result := nil; // nil: the engine reports a module load failure
   C := TJSContext(opaque);
@@ -630,8 +643,13 @@ begin
       raise EQuickJS.CreateFmt('no module loader installed for "%s"', [name]);
     kind := qjs_module_kind(ctx, attrs);
     if kind < 0 then Exit;
-    if not loader(name, TJSModuleKind(kind), source) then
-      raise EQuickJS.CreateFmt('module not found: "%s"', [name]);
+    fp.EnterHost;
+    try
+      if not loader(name, TJSModuleKind(kind), source) then
+        raise EQuickJS.CreateFmt('module not found: "%s"', [name]);
+    finally
+      fp.Leave;
+    end;
     text := Utf8Text(source) + #0;
     if kind = Ord(mkJson) then
       Exit(qjs_parse_json_module(ctx, module_name, PAnsiChar(text), Length(text) - 1));
@@ -665,6 +683,7 @@ var
   keep: IInterface;
   handler: TJSConsoleEvent;
   log: TQJSLogEvent;
+  fp: TQJSFloatingPointScope;
 begin
   Result := qjs_undefined;
   C := TJSContext(JS_GetContextOpaque(ctx));
@@ -697,12 +716,17 @@ begin
       logLevel := llInfo;
     end;
     handler := C.FConsoleHandler;
-    if Assigned(handler) then
-      handler(level, string.Join(' ', parts))
-    else
-    begin
-      log := PortLog();
-      if Assigned(log) then log(logLevel, string.Join(' ', parts));
+    fp.EnterHost;
+    try
+      if Assigned(handler) then
+        handler(level, string.Join(' ', parts))
+      else
+      begin
+        log := PortLog();
+        if Assigned(log) then log(logLevel, string.Join(' ', parts));
+      end;
+    finally
+      fp.Leave;
     end;
   except
     on E: Exception do
@@ -899,6 +923,7 @@ var
   R: TJSRuntime;
   C: TJSContext;
   handler: TJSInterruptEvent;
+  fp: TQJSFloatingPointScope;
 begin
   Result := 0;
   R := TJSRuntime(opaque);
@@ -909,8 +934,15 @@ begin
       if Assigned(C.FDebuggerInterrupt) and C.FDebuggerInterrupt() then
         Exit(1);
     handler := R.FInterruptCallback;
-    if Assigned(handler) and handler() then
-      Result := 1;
+    if Assigned(handler) then
+    begin
+      fp.EnterHost;
+      try
+        if handler() then Result := 1;
+      finally
+        fp.Leave;
+      end;
+    end;
   except
     // a failing callback must not unwind through the C engine; treat it as
     // a request to stop the script

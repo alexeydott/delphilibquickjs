@@ -21,6 +21,21 @@ uses
   Winapi.Windows;
 
 type
+  /// <summary>Thread-local transition between Delphi and ECMAScript floating-point state. Pair each entry with Leave in finally.</summary>
+  TQJSFloatingPointScope = record
+  private
+    FPreviousHost: PCardinal;
+    FSaved: UInt32;
+    FChanged: Boolean;
+  public
+    /// <summary>Enters IEEE binary64 arithmetic and retains the caller's complete MXCSR for Delphi callbacks.</summary>
+    procedure EnterEngine;
+    /// <summary>Restores the calling Delphi thread's floating-point environment for a host callback.</summary>
+    procedure EnterHost;
+    /// <summary>Restores the environment active immediately before this scope, including its sticky flags.</summary>
+    procedure Leave;
+  end;
+
   /// <summary>Allocates size bytes for the engine and returns a suitably aligned pointer. Return nil on failure.</summary>
   TAllocFn = function(opaque: Pointer; size: NativeUInt): Pointer; cdecl;
   /// <summary>Resizes a block from the same allocator and preserves its prefix. On allocation failure return nil and leave the original block valid.</summary>
@@ -130,6 +145,54 @@ var
   GRuntimeCount: Integer;
   GCrtModules: array[0..2] of HMODULE;
   GCrtModuleCount: Integer;
+
+// Non-nil only when this thread is executing the engine. Its address belongs
+// to the outermost active EnterEngine scope on this thread.
+threadvar
+  CurrentHostMXCSR: PCardinal;
+
+procedure LoadThreadMXCSR(Value: PCardinal);
+asm
+  {$IFDEF CPUX64} LDMXCSR [RCX].DWORD {$ELSE} LDMXCSR [EAX].DWORD {$ENDIF}
+end;
+
+procedure TQJSFloatingPointScope.EnterEngine;
+const
+  JSMXCSR: UInt32 = $1F80; // nearest even, gradual underflow, masked exceptions
+begin
+  FPreviousHost := CurrentHostMXCSR;
+  FChanged := FPreviousHost = nil;
+  if FChanged then
+  begin
+    FSaved := GetMXCSR;
+    CurrentHostMXCSR := @FSaved;
+    // System.SetMXCSR changes the process-wide DefaultMXCSR.
+    LoadThreadMXCSR(@JSMXCSR);
+  end;
+end;
+
+procedure TQJSFloatingPointScope.EnterHost;
+begin
+  FPreviousHost := CurrentHostMXCSR;
+  // Even Delphi-to-Delphi Work may change rounding inside shared.Execute.
+  // Preserve its caller's bits until the entire transaction returns.
+  FChanged := True;
+  FSaved := GetMXCSR;
+  if FPreviousHost <> nil then
+  begin
+    CurrentHostMXCSR := nil;
+    LoadThreadMXCSR(FPreviousHost);
+  end;
+end;
+
+procedure TQJSFloatingPointScope.Leave;
+begin
+  if FChanged then
+  begin
+    CurrentHostMXCSR := FPreviousHost;
+    LoadThreadMXCSR(@FSaved);
+  end;
+end;
 
 { ---------------------------------------------------------------------------
   CRT resolver
@@ -277,11 +340,17 @@ end;
 procedure HostLog(opaque: Pointer; level: Integer; text: PAnsiChar); cdecl;
 var
   log: TQJSLogEvent;
+  fp: TQJSFloatingPointScope;
 begin
   log := PortLog();
   if Assigned(log) then
     try
-      log(TQJSLogLevel(level), string(AnsiString(text)));
+      fp.EnterHost;
+      try
+        log(TQJSLogLevel(level), string(AnsiString(text)));
+      finally
+        fp.Leave;
+      end;
     except
       // a failing log handler must never break the engine
     end;
@@ -294,13 +363,19 @@ var
   log: TQJSLogEvent;
   handled: Boolean;
   text: string;
+  fp: TQJSFloatingPointScope;
 begin
   text := string(AnsiString(cond));
   handled := False;
   fatal := PortFatal();
   if Assigned(fatal) then
     try
-      handled := fatal(kind, text, string(AnsiString(fileName)), line);
+      fp.EnterHost;
+      try
+        handled := fatal(kind, text, string(AnsiString(fileName)), line);
+      finally
+        fp.Leave;
+      end;
     except
       handled := False;
     end;
@@ -309,8 +384,13 @@ begin
     log := PortLog();
     if Assigned(log) then
       try
-        log(llError, Format('QuickJS fatal condition (kind %d): %s at %s:%d',
-          [kind, text, string(AnsiString(fileName)), line]));
+        fp.EnterHost;
+        try
+          log(llError, Format('QuickJS fatal condition (kind %d): %s at %s:%d',
+            [kind, text, string(AnsiString(fileName)), line]));
+        finally
+          fp.Leave;
+        end;
       except
         // the process is about to die: a log handler must not change that
       end;

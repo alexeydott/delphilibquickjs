@@ -69,6 +69,10 @@ begin
 end;
 
 procedure TestEval(ctx: TJSContext);
+const
+  Cyr = #$043F#$0440#$0438#$0432#$0435#$0442;
+var
+  roundTrip: TJSValue;
 begin
   Check('eval 1+2 = 3', EvalInt(ctx, '1 + 2') = 3);
   Check('string concat', EvalText(ctx, '"Hello, " + "QuickJS!"') = 'Hello, QuickJS!');
@@ -87,14 +91,11 @@ begin
   // ASCII-safe unicode checks: JS escapes on one side, Delphi #$ code points
   // on the other, so the result does not depend on the .dpr text encoding
   Check('unicode literal length', EvalInt(ctx, '"\u043F\u0440\u0438\u0432\u0435\u0442".length') = 6);
-  begin
-    var cyr := #$043F#$0440#$0438#$0432#$0435#$0442;
-    var round := ctx.NewString(cyr);
-    try
-      Check('unicode string round trip', round.AsString(ctx) = cyr);
-    finally
-      ctx.FreeValue(round);
-    end;
+  roundTrip := ctx.NewString(Cyr);
+  try
+    Check('unicode string round trip', roundTrip.AsString(ctx) = Cyr);
+  finally
+    ctx.FreeValue(roundTrip);
   end;
   Check('regexp', EvalInt(ctx, '"a1b22".replace(/[0-9]+/g, "").length') = 2);
   Check('Date exists', EvalText(ctx, 'typeof Date.now()') = 'number');
@@ -186,6 +187,7 @@ end;
 procedure TestModules(ctx: TJSContext);
 var
   v: TJSValue;
+  raised: Boolean;
 begin
   ctx.SetModuleLoader(function(const ModuleName: string; out Source: string): Boolean
     begin
@@ -207,17 +209,15 @@ begin
   Check('ES module dynamic import', EvalInt(ctx, '__dyn') = 15);
 
   // a module that cannot be loaded must surface as a script error
-  begin
-    var raised := False;
-    try
-      v := ctx.Eval('import { x } from "missing";', 'app2.js', JS_EVAL_TYPE_MODULE);
-      ctx.FreeValue(v);
-    except
-      on E: EQuickJSScript do
-        raised := True;
-    end;
-    Check('missing module is reported', raised);
+  raised := False;
+  try
+    v := ctx.Eval('import { x } from "missing";', 'app2.js', JS_EVAL_TYPE_MODULE);
+    ctx.FreeValue(v);
+  except
+    on E: EQuickJSScript do
+      raised := True;
   end;
+  Check('missing module is reported', raised);
 end;
 
 procedure TestJobs(ctx: TJSContext);

@@ -97,6 +97,84 @@ begin
     end);
 end;
 
+// System.SetMXCSR also changes DefaultMXCSR for other threads.
+procedure WriteThreadMXCSR(Value: PCardinal);
+asm
+  {$IFDEF CPUX64} LDMXCSR [RCX].DWORD {$ELSE} LDMXCSR [EAX].DWORD {$ENDIF}
+end;
+
+procedure CheckHostMXCSR(Host, ProcessDefault: UInt32);
+begin
+  if (GetMXCSR <> Host) or (DefaultMXCSR <> ProcessDefault) then
+    raise Exception.Create('Engine changed the caller floating-point environment');
+end;
+
+procedure CheckEngineFloatingPoint(Rounding: UInt32);
+const
+  // Testing both signs distinguishes round-to-nearest from either directed mode.
+  Nearest = '((x) => (1+x === 1) && (-1-x === -1))(Number.EPSILON/2)';
+var
+  saved, host, nested, processDefault: UInt32;
+  ctx: IJSContext;
+  shared: IJSSharedContext;
+  callback: TJSCallback;
+  stack: string;
+
+begin
+  saved := GetMXCSR;
+  processDefault := DefaultMXCSR;
+  // Set flush-to-zero and sticky flags, preserving the caller's exception masks.
+  host := (saved and $1F80) or $8022 or Rounding;
+  nested := host xor $6000; // opposite rounding direction
+  WriteThreadMXCSR(@host);
+  try
+    ctx := QuickJSFactory.NewContext;
+    CheckHostMXCSR(host, processDefault);
+    if ctx.Eval('((z,x) => [1/z,z/z,x*1,1+Number.EPSILON/2,Math.cbrt(8)]' +
+      '.join(" "))(0,5e-324)').AsString <> 'Infinity NaN 5e-324 1 2' then
+      raise Exception.Create('Engine IEEE arithmetic or CRT math failed');
+    CheckHostMXCSR(host, processDefault);
+    try
+      ctx.Eval('let n = 1;' + #10 + 'throw new Error("marker");', 'fp-test.js');
+    except
+      on E: EQuickJSScript do stack := E.Stack;
+    end;
+    CheckHostMXCSR(host, processDefault);
+    if Pos('fp-test.js:2:', stack) = 0 then
+      raise Exception.Create('Missing CRT-formatted script location');
+
+    shared := QuickJSFactory.NewSharedContext;
+    shared.Execute(procedure(context: IJSContext)
+      begin
+        CheckHostMXCSR(host, processDefault);
+        WriteThreadMXCSR(@nested);
+        if not context.Eval(Nearest).AsBoolean or (GetMXCSR <> nested) then
+          raise Exception.Create('Shared transaction lost its floating-point state');
+      end);
+    CheckHostMXCSR(host, processDefault);
+    callback := function(const context: IJSContext; const This: IJSValue;
+      const Args: array of IJSValue): IJSValue
+      begin
+        CheckHostMXCSR(host, processDefault);
+        WriteThreadMXCSR(@nested);
+        if not context.Eval(Nearest).AsBoolean or (GetMXCSR <> nested) then
+          raise Exception.Create('Nested eval lost the callback floating-point state');
+        Result := nil;
+      end;
+    ctx.RegisterFunction('hostProbe', callback);
+    ctx.Eval('Promise.resolve().then(() => { hostProbe(); globalThis.resumed = ' + Nearest + '; });');
+    if (ctx.Runtime.RunJobs <> 1) or not ctx.Eval('globalThis.resumed').AsBoolean then
+      raise Exception.Create('Promise callback did not resume JS in IEEE mode');
+    CheckHostMXCSR(host, processDefault);
+    callback := nil;
+    shared := nil;
+    ctx := nil;
+    CheckHostMXCSR(host, processDefault);
+  finally
+    WriteThreadMXCSR(@saved);
+  end;
+end;
+
 procedure Run;
 const
   WorkerCount = 4;
@@ -111,6 +189,7 @@ var
   shared: IJSSharedContext;
   control: Pointer;
 begin
+  CheckEngineFloatingPoint($4000); // round upward on the calling thread
   FillChar(threads, SizeOf(threads), 0);
   start := TEvent.Create(nil, True, False, '');
   done := TEvent.Create(nil, True, False, '');
@@ -141,6 +220,7 @@ begin
         begin
           try
             try
+              CheckEngineFloatingPoint($2000); // round downward on each worker
               for n := 1 to 16 do
               begin
                 Cycle;

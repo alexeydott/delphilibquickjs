@@ -67,7 +67,7 @@ type
 implementation
 
 uses
-  System.Math;
+  System.Math, QuickJS.Internal.Platform;
 
 type
   /// RTTI pool of one exposed instance; every JS accessor holds a reference,
@@ -157,6 +157,7 @@ var
 procedure RttiFinalizer(rt: PJSRuntime; val: JSValue); cdecl;
 var
   entry: PQJSRttiEntry;
+  fp: TQJSFloatingPointScope;
 begin
   entry := JS_GetOpaque(val, RttiClassId);
   if entry = nil then
@@ -164,7 +165,12 @@ begin
   if entry^.Cache <> nil then
     entry^.Cache.Drop(entry);
   try
-    entry^.Scope := nil;
+    fp.EnterHost;
+    try
+      entry^.Scope := nil;
+    finally
+      fp.Leave;
+    end;
   except
     // An application destructor cannot unwind through the engine's C finalizer.
   end;
@@ -423,7 +429,7 @@ begin
   Result := TValue.FromOrdinal(AType.Handle, number);
 end;
 
-class function TQJSRtti.ToJS(Ctx: TJSContext; const Value: TValue): TJSValue;
+function MarshalToJS(Ctx: TJSContext; const Value: TValue): TJSValue;
 begin
   case Value.Kind of
     tkInteger:
@@ -443,13 +449,13 @@ begin
       if Value.AsObject = nil then
         Result := TJSValue.Null
       else
-        Result := Build(Ctx, Value.AsObject);
+        Result := TQJSRtti.Build(Ctx, Value.AsObject);
   else
     Result := TJSValue.Undefined;
   end;
 end;
 
-class function TQJSRtti.FromJS(Ctx: TJSContext; const Value: TJSValue;
+function MarshalFromJS(Ctx: TJSContext; const Value: TJSValue;
   AType: TRttiType): TValue;
 var
   entry: PQJSRttiEntry;
@@ -482,6 +488,33 @@ begin
       Result := TValue.From<string>(Value.AsString(Ctx));
   else
     Result := TValue.Empty;
+  end;
+end;
+
+// Member callbacks run in Delphi's environment. Coercion may execute JS
+// valueOf/toString methods, so marshal in the engine's environment.
+class function TQJSRtti.ToJS(Ctx: TJSContext; const Value: TValue): TJSValue;
+var
+  fp: TQJSFloatingPointScope;
+begin
+  fp.EnterEngine;
+  try
+    Result := MarshalToJS(Ctx, Value);
+  finally
+    fp.Leave;
+  end;
+end;
+
+class function TQJSRtti.FromJS(Ctx: TJSContext; const Value: TJSValue;
+  AType: TRttiType): TValue;
+var
+  fp: TQJSFloatingPointScope;
+begin
+  fp.EnterEngine;
+  try
+    Result := MarshalFromJS(Ctx, Value, AType);
+  finally
+    fp.Leave;
   end;
 end;
 
