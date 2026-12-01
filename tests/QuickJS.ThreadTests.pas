@@ -9,6 +9,13 @@ type
   [TestFixture]
   TQuickJSThreadTests = class
   public
+    [Test] procedure WorkersCompeteForOneSettlementWithoutTakingTheEngineLock;
+    [Test] procedure ClosingOneChannelDropsOnlyItsQueuedDeliveries;
+    [Test] procedure QueuedValueAndWorkerTicketAllowFinalContextRelease;
+    [Test] procedure LastChannelClosureWakesRuntimeWaiter;
+    [Test] procedure SourceContextCanCloseBeforeSiblingReceivesValue;
+    [Test] procedure SubmissionRacingCloseCannotDeliverOrRetainTheContext;
+    [Test] procedure DeliveryInProgressSurvivesReentrantClose;
     [Test] procedure IndependentRuntimesReleaseCallbackOwners;
     [Test] procedure SharedContextSerializesWholeTransactions;
     [Test] procedure ForeignThreadIsRejectedAndRuntimeRemainsUsable;
@@ -99,6 +106,224 @@ begin
     start := nil;
     allReady.Free;
   end;
+end;
+
+procedure TQuickJSThreadTests.WorkersCompeteForOneSettlementWithoutTakingTheEngineLock;
+var
+  shared: IJSSharedContext;
+  accepted, attempts: Integer;
+begin
+  accepted := 0;
+  attempts := 0;
+  shared := QuickJSFactory.NewSharedContext;
+  shared.Execute(procedure(ctx: IJSContext)
+    var
+      ticket: IJSDeferred;
+      jobs: IJSRuntimeJobs;
+      promise, value, observed: IJSValue;
+      view: IJSPromise;
+    begin
+      jobs := ctx.Runtime as IJSRuntimeJobs;
+      ticket := (ctx as IJSPromiseContext).NewDeferred(promise);
+      view := promise as IJSPromise;
+      value := ctx.Eval('({answer:42})');
+      RunTogether(procedure
+        var won: Boolean;
+        begin
+          if Odd(TInterlocked.Increment(attempts)) then won := ticket.Resolve(value)
+          else won := ticket.Reject(value);
+          if won then TInterlocked.Increment(accepted);
+        end);
+      Assert.AreEqual(1, accepted);
+      Assert.IsTrue(ticket.State = dsQueued);
+      Assert.IsTrue(view.State = psPending);
+      Assert.IsFalse(view.TryGetSettlement(observed));
+      Assert.IsTrue(jobs.WaitForDelivery(0));
+      Assert.AreEqual(0, jobs.RunJobs(0));
+      Assert.AreEqual(1, jobs.RunJobs(1));
+      Assert.IsTrue(ticket.State = dsDelivered);
+      Assert.IsTrue(view.TryGetSettlement(observed));
+      Assert.IsTrue(ctx.Call(ctx.Eval('(a,b)=>a===b'), [value, observed]).AsBoolean);
+      Assert.IsFalse(jobs.WaitForDelivery(0));
+      Assert.IsFalse(ticket.Resolve(99));
+    end);
+end;
+
+procedure TQuickJSThreadTests.ClosingOneChannelDropsOnlyItsQueuedDeliveries;
+var
+  rt: IJSRuntime;
+  first, second: IJSContext;
+  a, b, pending: IJSDeferred;
+  pa, pb, pc, settled: IJSValue;
+  jobs: IJSRuntimeJobs;
+begin
+  rt := QuickJSFactory.NewRuntime;
+  jobs := rt as IJSRuntimeJobs;
+  first := rt.NewContext;
+  second := rt.NewContext;
+  a := (first as IJSPromiseContext).NewDeferred(pa);
+  b := (second as IJSPromiseContext).NewDeferred(pb);
+  pending := (first as IJSPromiseContext).NewDeferred(pc);
+  Assert.IsTrue(a.Resolve(1));
+  Assert.IsTrue(b.Reject('worker error'));
+  (first as IJSPromiseContext).CloseDeliveries;
+  (first as IJSPromiseContext).CloseDeliveries;
+  Assert.IsTrue(a.State = dsClosed);
+  Assert.IsTrue(pending.State = dsClosed);
+  Assert.IsFalse(pending.Reject('late'));
+  Assert.IsTrue((pa as IJSPromise).State = psPending);
+  Assert.WillRaise(procedure begin (first as IJSPromiseContext).NewDeferred(pc); end, EQuickJS);
+  Assert.AreEqual(1, rt.RunJobs);
+  Assert.IsTrue((pb as IJSPromise).State = psRejected);
+  Assert.IsTrue((pb as IJSPromise).TryGetSettlement(settled));
+  Assert.AreEqual('worker error', settled.AsString);
+  (second as IJSPromiseContext).CloseDeliveries;
+  Assert.IsFalse(jobs.WaitForDelivery(5000));
+end;
+
+procedure TQuickJSThreadTests.QueuedValueAndWorkerTicketAllowFinalContextRelease;
+var
+  rt: IJSRuntime;
+  ticket: IJSDeferred;
+  finalized: Integer;
+  procedure Post;
+  var ctx: IJSContext; promise, obj: IJSValue;
+  begin
+    ctx := rt.NewContext;
+    ctx.AddFinalizer(procedure begin Inc(finalized); end);
+    ticket := (ctx as IJSPromiseContext).NewDeferred(promise);
+    obj := ctx.Eval('({keep:1})');
+    Assert.IsTrue(ticket.Resolve(obj));
+  end;
+begin
+  finalized := 0;
+  rt := QuickJSFactory.NewRuntime;
+  Post;
+  Assert.AreEqual(1, finalized);
+  Assert.AreEqual(0, rt.ContextCount);
+  Assert.AreEqual(0, rt.RunJobs);
+  rt := nil;
+  RunTogether(procedure
+    begin
+      if ticket.Resolve(2) or (ticket.State <> dsClosed) then
+        raise Exception.Create('Late submission accepted');
+    end);
+end;
+
+procedure TQuickJSThreadTests.LastChannelClosureWakesRuntimeWaiter;
+var
+  ctx: IJSContext;
+  jobs: IJSRuntimeJobs;
+  ready: TEvent;
+  waiter: TThread;
+  signaled: Boolean;
+begin
+  ctx := QuickJSFactory.NewContext;
+  jobs := ctx.Runtime as IJSRuntimeJobs;
+  ready := TEvent.Create(nil, True, False, '');
+  try
+    waiter := TThread.CreateAnonymousThread(procedure
+      begin
+        ready.SetEvent;
+        signaled := jobs.WaitForDelivery(30000);
+      end);
+    waiter.FreeOnTerminate := False;
+    waiter.Start;
+    try
+      Assert.IsTrue(ready.WaitFor(5000) = wrSignaled);
+      (ctx as IJSPromiseContext).CloseDeliveries;
+      Assert.AreEqual(Cardinal(WAIT_OBJECT_0), WaitForSingleObject(waiter.Handle, 5000));
+      Assert.IsFalse(signaled);
+      Assert.IsTrue(waiter.FatalException = nil);
+    finally
+      waiter.Free;
+    end;
+  finally
+    ready.Free;
+  end;
+end;
+
+procedure TQuickJSThreadTests.SourceContextCanCloseBeforeSiblingReceivesValue;
+var
+  runtime: IJSRuntime;
+  target: IJSContext;
+  promise, resultValue: IJSValue;
+  ticket: IJSDeferred;
+  procedure Send;
+  var source: IJSContext; value: IJSValue;
+  begin
+    source := runtime.NewContext;
+    value := source.Eval('({n:42})');
+    Assert.IsTrue(ticket.Resolve(value));
+  end;
+begin
+  runtime := QuickJSFactory.NewRuntime;
+  target := runtime.NewContext;
+  ticket := (target as IJSPromiseContext).NewDeferred(promise);
+  Send;
+  Assert.AreEqual(1, runtime.ContextCount);
+  Assert.AreEqual(1, runtime.RunJobs);
+  Assert.IsTrue((promise as IJSPromise).TryGetSettlement(resultValue));
+  target.SetGlobalProperty('received', resultValue);
+  Assert.AreEqual(42, target.Eval('received.n').AsInteger);
+end;
+
+procedure TQuickJSThreadTests.SubmissionRacingCloseCannotDeliverOrRetainTheContext;
+var
+  shared: IJSSharedContext;
+  ticket: IJSDeferred;
+  promise: IJSValue;
+  index, accepted: Integer;
+begin
+  shared := QuickJSFactory.NewSharedContext;
+  shared.Execute(procedure(ctx: IJSContext)
+    begin ticket := (ctx as IJSPromiseContext).NewDeferred(promise); end);
+  index := 0;
+  accepted := 0;
+  RunTogether(procedure
+    begin
+      if TInterlocked.Increment(index) = 1 then
+        shared.Execute(procedure(ctx: IJSContext)
+          begin (ctx as IJSPromiseContext).CloseDeliveries; end)
+      else if ticket.Resolve('result') then TInterlocked.Increment(accepted);
+    end);
+  Assert.IsTrue(accepted <= 1);
+  Assert.IsTrue(ticket.State = dsClosed);
+  shared.Execute(procedure(ctx: IJSContext)
+    begin
+      Assert.AreEqual(0, ctx.Runtime.RunJobs);
+      Assert.IsTrue((promise as IJSPromise).State = psPending);
+    end);
+end;
+
+procedure TQuickJSThreadTests.DeliveryInProgressSurvivesReentrantClose;
+var
+  ctx: IJSContext;
+  first, second: IJSDeferred;
+  pa, pb, resultValue: IJSValue;
+  nested: Integer;
+begin
+  ctx := QuickJSFactory.NewContext;
+  nested := -1;
+  first := (ctx as IJSPromiseContext).NewDeferred(pa);
+  second := (ctx as IJSPromiseContext).NewDeferred(pb);
+  ctx.RegisterFunction('closeChannel', function(const host: IJSContext; const this: IJSValue;
+    const args: array of IJSValue): IJSValue
+    begin
+      nested := host.Runtime.RunJobs;
+      (host as IJSPromiseContext).CloseDeliveries;
+      Result := nil;
+    end);
+  Assert.IsTrue(first.Resolve(ctx.Eval('({get then(){closeChannel(); return r => r(42)}})')));
+  Assert.IsTrue(second.Resolve(99));
+  Assert.AreEqual(1, (ctx.Runtime as IJSRuntimeJobs).RunJobs(1));
+  Assert.AreEqual(0, nested);
+  Assert.IsTrue(first.State = dsDelivered);
+  Assert.IsTrue(second.State = dsClosed);
+  Assert.IsTrue((pa as IJSPromise).State = psPending);
+  ctx.Runtime.RunJobs;
+  Assert.IsTrue((pa as IJSPromise).TryGetSettlement(resultValue));
+  Assert.AreEqual(42, resultValue.AsInteger);
 end;
 
 procedure TQuickJSThreadTests.IndependentRuntimesReleaseCallbackOwners;

@@ -32,6 +32,25 @@ begin
     Inc(Result, item.AllocatedBlockCount);
 end;
 
+procedure DeliveryCycle(const Ctx: IJSContext);
+var
+  channel: IJSPromiseContext;
+  ticket, queued: IJSDeferred;
+  promise, argument: IJSValue;
+begin
+  channel := Ctx as IJSPromiseContext;
+  ticket := channel.NewDeferred(promise);
+  argument := Ctx.NewObject;
+  if not ticket.Resolve(argument) then raise Exception.Create('First delivery refused');
+  if Ctx.Runtime.RunJobs <> 1 then raise Exception.Create('Missing delivery');
+  queued := channel.NewDeferred(promise);
+  queued.Reject(argument);
+  ticket := channel.NewDeferred(promise);
+  ticket := nil; // queue cleanup for an abandoned capability
+  channel.CloseDeliveries;
+  if queued.State <> dsClosed then raise Exception.Create('Delivery survived shutdown');
+end;
+
 procedure Cycle;
 var
   ctx: IJSContext;
@@ -39,6 +58,7 @@ var
   model: IModel;
 begin
   ctx := QuickJSFactory.NewContext;
+  DeliveryCycle(ctx);
   dbg := QuickJSFactory.NewDebugger(ctx);
   dbg.Enable;
   model := TModel.Create;

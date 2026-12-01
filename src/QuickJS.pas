@@ -86,6 +86,83 @@ type
     function Clone: IJSValue;
   end;
 
+  /// <summary>The state of a native JavaScript Promise.</summary>
+  TJSPromiseState = (
+    /// <summary>Waiting for settlement, possibly through an adopted thenable.</summary>
+    psPending,
+    /// <summary>The Promise has a fulfillment value.</summary>
+    psFulfilled,
+    /// <summary>The Promise has a rejection reason.</summary>
+    psRejected);
+
+  /// <summary>Progress of a Delphi request to invoke one of the JS resolving functions.</summary>
+  TJSDeliveryState = (
+    /// <summary>Accepting a first submission.</summary>
+    dsPending,
+    /// <summary>The owner can now dispatch this request.</summary>
+    dsQueued,
+    /// <summary>The pump has claimed the request.</summary>
+    dsDelivering,
+    /// <summary>The engine resolving function returned successfully.</summary>
+    dsDelivered,
+    /// <summary>Shutdown discarded the request before delivery.</summary>
+    dsClosed,
+    /// <summary>Dispatch raised an error on the pumping thread.</summary>
+    dsFailed);
+
+  /// <summary>Additional view of a native Promise value, obtained through QueryInterface.</summary>
+  IJSPromise = interface(IUnknown)
+    ['{01B3DA6E-EEA9-49E1-A3AD-2E96FACAD5A4}']
+    /// <summary>Reads the native state in the owning execution scope.</summary>
+    function State: TJSPromiseState;
+    /// <summary>Returns an owned fulfillment value or rejection reason. Returns False and nil while pending.</summary>
+    function TryGetSettlement(out Value: IJSValue): Boolean;
+  end;
+
+  /// <summary>A thread-safe producer ticket. Retaining the ticket alone allows the context to close.</summary>
+  IJSDeferred = interface(IUnknown)
+    ['{92E68B19-7E05-43DF-AE63-61FE4025DFE7}']
+    /// <summary>Queues a same-runtime JS value from any thread. True means this submission won.</summary>
+    function Resolve(const Value: IJSValue): Boolean; overload;
+    /// <summary>Queues a Delphi string from any thread. The owner constructs the JS string.</summary>
+    function Resolve(const Text: string): Boolean; overload;
+    /// <summary>Queues a Delphi integer as a JavaScript Number, subject to binary64 precision.</summary>
+    function Resolve(Value: Int64): Boolean; overload;
+    /// <summary>Queues a same-runtime value as the rejection reason.</summary>
+    function Reject(const Reason: IJSValue): Boolean; overload;
+    /// <summary>Queues a string rejection reason from any thread.</summary>
+    function Reject(const Reason: string): Boolean; overload;
+    /// <summary>Reads delivery progress from any thread, including after context destruction.</summary>
+    function State: TJSDeliveryState;
+  end;
+
+  /// <summary>Context service for creating and shutting down worker deliveries.</summary>
+  IJSPromiseContext = interface(IUnknown)
+    ['{37B99783-A563-43FA-8243-1534F7B2CDCD}']
+    /// <summary>Returns a worker ticket and a separate managed JS Promise. The Promise retains the context.</summary>
+    function NewDeferred(out Promise: IJSValue): IJSDeferred;
+    /// <summary>Closes this context's delivery channel in its execution scope. Pending and queued requests become closed.</summary>
+    procedure CloseDeliveries;
+  end;
+
+  /// <summary>Runtime-wide service for pumping worker deliveries and JavaScript jobs.</summary>
+  IJSRuntimeJobs = interface(IUnknown)
+    ['{A955E33F-B63E-4DEB-B167-6F0117E20D43}']
+    /// <summary>Dispatches at most MaxJobs host requests and JS jobs combined. Zero and nested pumps perform no work.</summary>
+    function RunJobs(MaxJobs: Integer): Integer;
+    /// <summary>Waits up to TimeoutMs for host work. Returns False at timeout or when all delivery channels have closed.</summary>
+    function WaitForDelivery(TimeoutMs: Cardinal): Boolean;
+  end;
+
+  /// <summary>Context service for strict JSON text interchange.</summary>
+  IJSJson = interface(IUnknown)
+    ['{E45F8F55-8FAA-4D2B-B683-636B93269A75}']
+    /// <summary>Parses a JSON document and includes SourceName in syntax diagnostics.</summary>
+    function Parse(const Text: string; const SourceName: string = 'input.json'): IJSValue;
+    /// <summary>Returns False and empty text for a top-level undefined result. Serialization errors raise EQuickJSScript.</summary>
+    function TryStringify(const Value: IJSValue; out Text: string): Boolean;
+  end;
+
   /// <summary>An engine heap and its promise job queue.</summary>
   IJSRuntime = interface(IUnknown)
     ['{0A67969A-2D38-4A3A-9B3E-59DE77448D2D}']
@@ -99,7 +176,7 @@ type
     procedure SetInterruptHandler(const Handler: TJSInterruptEvent);
     /// <summary>Collects unreferenced JavaScript cycles.</summary>
     procedure RunGC;
-    /// <summary>Runs queued promise jobs and returns the number executed.</summary>
+    /// <summary>Drains queued host deliveries and JavaScript jobs and returns their combined count.</summary>
     function RunJobs: Integer;
     /// <summary>Reports whether this runtime is draining jobs.</summary>
     function GetRunningJobs: Boolean;
@@ -417,11 +494,68 @@ type
       const Keep: IInterface = nil);
   end;
 
+  TDelivery = class;
+  TDeliveryPort = class(TInterfacedObject)
+  private
+    FFirst, FLast: TDelivery;
+    FReady: TEvent;
+    FOpenChannels: Integer;
+    procedure Append(Item: TDelivery);
+    procedure Unlink(Item: TDelivery);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function DispatchOne: Boolean;
+  end;
+
+  // A lazily shared native reference can cross the mailbox without retaining
+  // its originating Delphi context. The runtime guard protects its final release.
+  TValueLease = class(TInterfacedObject)
+    Runtime: TManagedRuntime;
+    KeepRuntime: IJSRuntime;
+    Raw: JSValue;
+    destructor Destroy; override;
+  end;
+
+  TDeliveryAction = (daRelease, daResolve, daReject);
+  TPayloadKind = (pkText, pkInteger, pkValue);
+  TDelivery = class(TInterfacedObject)
+    Prev, Next: TDelivery;
+    Context: TManagedContext; // valid under the runtime guard until detached
+    Status: TJSDeliveryState;
+    Action: TDeliveryAction;
+    Kind: TPayloadKind;
+    Text: string;
+    Number: Int64;
+    Lease: IInterface;
+    Raw: JSValue;
+    Functions: array[0..1] of JSValue;
+    procedure ClearResources(Ctx: TManagedContext);
+    procedure Invoke(Ctx: TManagedContext);
+  end;
+
+  TDeferred = class(TInterfacedObject, IJSDeferred)
+    Port: TDeliveryPort;
+    Item: TDelivery;
+    KeepPort, KeepItem: IInterface;
+    function Submit(Action: TDeliveryAction; Kind: TPayloadKind;
+      const Text: string; Number: Int64; const Value: IJSValue): Boolean;
+    destructor Destroy; override;
+    function Resolve(const Value: IJSValue): Boolean; overload;
+    function Resolve(const Text: string): Boolean; overload;
+    function Resolve(Value: Int64): Boolean; overload;
+    function Reject(const Reason: IJSValue): Boolean; overload;
+    function Reject(const Reason: string): Boolean; overload;
+    function State: TJSDeliveryState;
+  end;
+
   TManagedValue = class(TInterfacedObject, IJSValue)
   private
     FCtx: TManagedContext;
     FKeepContext: IJSContext;
     FRaw: TJSValue;
+    FLease: IInterface;
+    function ShareRaw: IInterface;
     constructor Create(Context: TManagedContext; const Raw: TJSValue);
     destructor Destroy; override;
   public
@@ -441,11 +575,19 @@ type
     function Clone: IJSValue;
   end;
 
-  TManagedRuntime = class(TInterfacedObject, IJSRuntime)
+  TManagedPromise = class(TManagedValue, IJSPromise)
+    function State: TJSPromiseState;
+    function TryGetSettlement(out Value: IJSValue): Boolean;
+  end;
+
+  TManagedRuntime = class(TInterfacedObject, IJSRuntime, IJSRuntimeJobs)
   private
     FNative: TJSRuntime;
     FNativeOwner: IJSNativeRuntime;
     FContexts: TList<TManagedContext>;
+    FPort: TDeliveryPort;
+    FKeepPort: IInterface;
+    FPumping, FPreferNative: Boolean;
     FOwner, FActive: TThreadID;
     FDepth: Integer;
     FShared: Boolean;
@@ -457,19 +599,28 @@ type
     procedure SetMaxStackSize(Bytes: NativeUInt);
     procedure SetInterruptHandler(const Handler: TJSInterruptEvent);
     procedure RunGC;
-    function RunJobs: Integer;
+    function RunJobs: Integer; overload;
+    function RunJobs(MaxJobs: Integer): Integer; overload;
+    function WaitForDelivery(TimeoutMs: Cardinal): Boolean;
     function GetRunningJobs: Boolean;
     function GetInterruptHandler: TJSInterruptEvent;
     function GetContextCount: Integer;
     function GetContext(Index: Integer): IJSContext;
   end;
 
-  TManagedContext = class(TWeakTarget, IJSContext)
+  TManagedContext = class(TWeakTarget, IJSContext, IJSPromiseContext, IJSJson)
   private
     FNative: TJSContext;
     FNativeOwner: IJSNativeContext;
     FRuntime: TManagedRuntime;
     FKeepRuntime: IJSRuntime;
+    FDeliveries: TDictionary<TDelivery, IInterface>;
+    FDeliveryClosed, FChannelRegistered: Boolean;
+    procedure ShutdownDeliveries;
+    function NewDeferred(out Promise: IJSValue): IJSDeferred;
+    procedure CloseDeliveries;
+    function Parse(const Text: string; const SourceName: string): IJSValue;
+    function TryStringify(const Value: IJSValue; out Text: string): Boolean;
     constructor Create(Runtime: TManagedRuntime);
     destructor Destroy; override;
     function Pin: IJSContext;
@@ -635,6 +786,8 @@ begin
   inherited Create;
   FOwner := GetCurrentThreadId;
   FShared := Shared;
+  FPort := TDeliveryPort.Create;
+  FKeepPort := FPort;
   FContexts := TList<TManagedContext>.Create;
   FNative := TJSRuntime.Create;
   FNativeOwner := FNative;
@@ -657,6 +810,14 @@ begin
   FNativeOwner := FNative;
   FNative.AcquireLifetime := PinUnknown;
   Runtime.FContexts.Add(Self);
+  TMonitor.Enter(Runtime.FPort);
+  try
+    if Runtime.FPort.FOpenChannels = 0 then Runtime.FPort.FReady.ResetEvent;
+    Inc(Runtime.FPort.FOpenChannels);
+    FChannelRegistered := True;
+  finally
+    TMonitor.Exit(Runtime.FPort);
+  end;
 end;
 
 destructor TManagedContext.Destroy;
@@ -666,6 +827,7 @@ begin
   if FRuntime <> nil then
   begin
     guard.Enter(FRuntime, amCleanup);
+    ShutdownDeliveries;
     FRuntime.FContexts.Remove(Self);
     FNativeOwner := nil;
   end;
@@ -684,6 +846,380 @@ begin
   until TInterlocked.CompareExchange(FRefCount, count + 1, count) = count;
   Result := Self;
   _Release;
+end;
+
+constructor TDeliveryPort.Create;
+begin
+  inherited;
+  FReady := TEvent.Create(nil, True, True, '');
+end;
+
+destructor TDeliveryPort.Destroy;
+begin
+  FReady.Free;
+  inherited;
+end;
+
+// The runtime monitor may acquire the mailbox monitor. Producers acquire
+// only the mailbox. No JS call or native release runs under that monitor.
+procedure TDeliveryPort.Append(Item: TDelivery);
+begin
+  Item.Prev := FLast;
+  if FLast = nil then FFirst := Item else FLast.Next := Item;
+  FLast := Item;
+  Item.Status := dsQueued;
+  FReady.SetEvent;
+end;
+
+procedure TDeliveryPort.Unlink(Item: TDelivery);
+begin
+  if Item.Next = nil then FLast := Item.Prev else Item.Next.Prev := Item.Prev;
+  if Item.Prev = nil then FFirst := Item.Next else Item.Prev.Next := Item.Next;
+  Item.Prev := nil;
+  Item.Next := nil;
+  if FFirst = nil then FReady.ResetEvent;
+end;
+
+function TDeliveryPort.DispatchOne: Boolean;
+var
+  item: TDelivery;
+  keep: IInterface;
+  ctx: TManagedContext;
+  keepCtx: IJSContext;
+  outcome: TJSDeliveryState;
+begin
+  TMonitor.Enter(Self);
+  try
+    item := FFirst;
+    if item = nil then Exit(False);
+    keep := item;
+    ctx := item.Context;
+    keepCtx := ctx.Pin;
+    Unlink(item);
+    if keepCtx = nil then
+    begin
+      // The destructor already owns cleanup and is waiting for the runtime.
+      item.Status := dsClosed;
+      Exit(True);
+    end;
+    item.Status := dsDelivering;
+  finally
+    TMonitor.Exit(Self);
+  end;
+  ctx.FDeliveries.Remove(item);
+  outcome := dsFailed;
+  try
+    item.Invoke(ctx);
+    outcome := dsDelivered;
+  finally
+    TMonitor.Enter(Self);
+    try
+      item.Status := outcome;
+    finally
+      TMonitor.Exit(Self);
+    end;
+    item.ClearResources(ctx);
+  end;
+  Result := True;
+end;
+
+procedure TDelivery.ClearResources(Ctx: TManagedContext);
+begin
+  qjs_free_value(Ctx.FNative.Handle, Functions[0]);
+  qjs_free_value(Ctx.FNative.Handle, Functions[1]);
+  Lease := nil;
+  Text := '';
+  Context := nil;
+end;
+
+procedure TDelivery.Invoke(Ctx: TManagedContext);
+var
+  arg, returned: TJSValue;
+begin
+  if Action = daRelease then Exit;
+  case Kind of
+    pkText: arg := Ctx.FNative.NewString(Text);
+    pkInteger: arg := TJSValue.FromInteger(Number);
+    pkValue: arg := TJSValue.Wrap(Raw);
+  end;
+  try
+    returned := Ctx.FNative.Call(TJSValue.Wrap(Functions[Ord(Action = daReject)]),
+      [arg], TJSValue.Undefined);
+    returned.Release(Ctx.FNative);
+  finally
+    if Kind = pkText then arg.Release(Ctx.FNative);
+  end;
+end;
+
+function TDeferred.Submit(Action: TDeliveryAction; Kind: TPayloadKind;
+  const Text: string; Number: Int64; const Value: IJSValue): Boolean;
+var
+  v: TManagedValue;
+begin
+  v := nil;
+  if Kind = pkValue then
+  begin
+    if State <> dsPending then Exit(False);
+    if Value = nil then raise EArgumentNilException.Create('Value');
+    v := Value as TManagedValue;
+    if v.FCtx.FRuntime.FPort <> Port then
+      raise EQuickJS.Create('Value belongs to a different QuickJS runtime');
+  end;
+  TMonitor.Enter(Port);
+  try
+    if Item.Status <> dsPending then Exit(False);
+    if v <> nil then
+    begin
+      Item.Lease := v.ShareRaw;
+      Item.Raw := v.FRaw.Raw;
+    end;
+    Item.Action := Action;
+    Item.Kind := Kind;
+    Item.Text := Text;
+    Item.Number := Number;
+    Port.Append(Item);
+    Result := True;
+  finally
+    TMonitor.Exit(Port);
+  end;
+end;
+
+function TDeferred.Resolve(const Value: IJSValue): Boolean;
+begin
+  Result := Submit(daResolve, pkValue, '', 0, Value);
+end;
+
+function TDeferred.Resolve(const Text: string): Boolean;
+begin
+  Result := Submit(daResolve, pkText, Text, 0, nil);
+end;
+
+function TDeferred.Resolve(Value: Int64): Boolean;
+begin
+  Result := Submit(daResolve, pkInteger, '', Value, nil);
+end;
+
+function TDeferred.Reject(const Reason: IJSValue): Boolean;
+begin
+  Result := Submit(daReject, pkValue, '', 0, Reason);
+end;
+
+function TDeferred.Reject(const Reason: string): Boolean;
+begin
+  Result := Submit(daReject, pkText, Reason, 0, nil);
+end;
+
+function TDeferred.State: TJSDeliveryState;
+begin
+  TMonitor.Enter(Port);
+  try
+    Result := Item.Status;
+  finally
+    TMonitor.Exit(Port);
+  end;
+end;
+
+destructor TDeferred.Destroy;
+begin
+  // Dropping the last unsubmitted ticket schedules cleanup on the owner.
+  if Item <> nil then Submit(daRelease, pkInteger, '', 0, nil);
+  inherited;
+end;
+
+function TManagedValue.ShareRaw: IInterface;
+var
+  lease: TValueLease;
+begin
+  // Caller holds this runtime's mailbox lock and a live value interface.
+  if FLease = nil then
+  begin
+    lease := TValueLease.Create;
+    lease.KeepRuntime := FCtx.FKeepRuntime;
+    lease.Runtime := FCtx.FRuntime;
+    lease.Raw := FRaw.Raw;
+    FLease := lease;
+  end;
+  Result := FLease;
+end;
+
+destructor TValueLease.Destroy;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Runtime, amCleanup, KeepRuntime);
+  qjs_free_value_rt(Runtime.FNative.Handle, Raw);
+  inherited;
+end;
+
+function TManagedContext.NewDeferred(out Promise: IJSValue): IJSDeferred;
+var
+  guard: TEngineGuard;
+  item: TDelivery;
+  keep: IInterface;
+  ticket: TDeferred;
+  raw: TJSValue;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  if FDeliveryClosed then raise EQuickJS.Create('Promise delivery channel is closed');
+  if FDeliveries = nil then FDeliveries := TDictionary<TDelivery,IInterface>.Create;
+  item := TDelivery.Create;
+  keep := item;
+  item.Context := Self;
+  raw := TJSValue.Wrap(JS_NewPromiseCapability(FNative.Handle, @item.Functions[0]));
+  if raw.IsException then FNative.CheckPending('NewDeferred');
+  try
+    Promise := Own(raw);
+    FDeliveries.Add(item, keep);
+    try
+      ticket := TDeferred.Create;
+      Result := ticket;
+      ticket.Port := FRuntime.FPort;
+      ticket.KeepPort := ticket.Port;
+      ticket.KeepItem := item;
+      ticket.Item := item;
+    except
+      FDeliveries.Remove(item);
+      raise;
+    end;
+  except
+    item.ClearResources(Self);
+    Promise := nil;
+    raise;
+  end;
+end;
+
+procedure TManagedContext.ShutdownDeliveries;
+var
+  item: TDelivery;
+  port: TDeliveryPort;
+  registered: TDictionary<TDelivery,IInterface>;
+begin
+  if FDeliveryClosed then Exit;
+  FDeliveryClosed := True;
+  registered := FDeliveries;
+  FDeliveries := nil;
+  if not FChannelRegistered then Exit;
+  port := FRuntime.FPort;
+  try
+    TMonitor.Enter(port);
+    try
+      if registered <> nil then
+        for item in registered.Keys do
+        begin
+          if item.Status = dsQueued then port.Unlink(item);
+          item.Status := dsClosed;
+        end;
+      Dec(port.FOpenChannels);
+      if port.FOpenChannels = 0 then port.FReady.SetEvent;
+    finally
+      TMonitor.Exit(port);
+    end;
+    if registered <> nil then
+      for item in registered.Keys do item.ClearResources(Self);
+  finally
+    registered.Free;
+  end;
+end;
+
+procedure TManagedContext.CloseDeliveries;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  ShutdownDeliveries;
+end;
+
+function TManagedRuntime.WaitForDelivery(TimeoutMs: Cardinal): Boolean;
+var
+  started, elapsed: UInt64;
+  remaining: Cardinal;
+begin
+  started := GetTickCount64;
+  remaining := TimeoutMs;
+  repeat
+    TMonitor.Enter(FPort);
+    try
+      if FPort.FFirst <> nil then Exit(True);
+      if FPort.FOpenChannels = 0 then Exit(False);
+    finally
+      TMonitor.Exit(FPort);
+    end;
+    if TimeoutMs <> INFINITE then
+    begin
+      elapsed := GetTickCount64 - started;
+      if elapsed >= TimeoutMs then Exit(False);
+      remaining := TimeoutMs - Cardinal(elapsed);
+    end;
+    // Another consumer may claim the work between the wake and our check.
+  until FPort.FReady.WaitFor(remaining) <> wrSignaled;
+  Result := False;
+end;
+
+function TManagedRuntime.RunJobs(MaxJobs: Integer): Integer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  if MaxJobs < 0 then raise EArgumentOutOfRangeException.Create('MaxJobs');
+  Result := 0;
+  if FPumping then Exit;
+  FPumping := True;
+  try
+    while Result < MaxJobs do
+    begin
+      if FPreferNative and (FNative.RunJobs(1) <> 0) then
+        FPreferNative := False
+      else if FPort.DispatchOne then
+        FPreferNative := True
+      else if FNative.RunJobs(1) = 0 then
+        Break
+      else
+        FPreferNative := False;
+      Inc(Result);
+    end;
+  finally
+    FPumping := False;
+  end;
+end;
+
+function TManagedPromise.State: TJSPromiseState;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall);
+  Result := TJSPromiseState(JS_PromiseState(FCtx.FNative.Handle, FRaw.Raw));
+end;
+
+function TManagedPromise.TryGetSettlement(out Value: IJSValue): Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall);
+  Result := JS_PromiseState(FCtx.FNative.Handle, FRaw.Raw) <> Ord(psPending);
+  if Result then Value := FCtx.Own(TJSValue.Wrap(JS_PromiseResult(FCtx.FNative.Handle, FRaw.Raw)))
+  else Value := nil;
+end;
+
+function TManagedContext.Parse(const Text: string; const SourceName: string): IJSValue;
+var
+  guard: TEngineGuard;
+  data, name: UTF8String;
+  raw: TJSValue;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  data := UTF8String(Text) + #0;
+  name := UTF8String(SourceName) + #0;
+  raw := TJSValue.Wrap(JS_ParseJSON(FNative.Handle, PAnsiChar(data), Length(data)-1, PAnsiChar(name)));
+  if raw.IsException then FNative.CheckPending(SourceName);
+  Result := Own(raw);
+end;
+
+function TManagedContext.TryStringify(const Value: IJSValue; out Text: string): Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := FNative.Stringify(Unwrap(Value), Text);
 end;
 
 function TManagedContext.Pin: IJSContext;
@@ -741,7 +1277,8 @@ begin
   if FCtx <> nil then
   begin
     guard.Enter(FCtx.FRuntime, amCleanup);
-    FRaw.Release(FCtx.FNative);
+    if FLease = nil then FRaw.Release(FCtx.FNative);
+    FLease := nil;
   end;
   inherited;
 end;
@@ -751,7 +1288,10 @@ var
   value: TJSValue;
 begin
   try
-    Result := TManagedValue.Create(Self, Raw);
+    if Raw.IsObject and (JS_PromiseState(FNative.Handle, Raw.Raw) >= 0) then
+      Result := TManagedPromise.Create(Self, Raw)
+    else
+      Result := TManagedValue.Create(Self, Raw);
   except
     value := Raw;
     value.Release(FNative);
@@ -1125,11 +1665,8 @@ begin
 end;
 
 function TManagedRuntime.RunJobs: Integer;
-var
-  guard: TEngineGuard;
 begin
-  guard.Enter(Self, amCall, Self);
-  Result := FNative.RunJobs;
+  Result := RunJobs(MaxInt);
 end;
 
 function TManagedRuntime.GetRunningJobs: Boolean;
@@ -1137,7 +1674,7 @@ var
   guard: TEngineGuard;
 begin
   guard.Enter(Self, amCall, Self);
-  Result := FNative.RunningJobs;
+  Result := FPumping or FNative.RunningJobs;
 end;
 
 function TManagedRuntime.GetInterruptHandler: TJSInterruptEvent;

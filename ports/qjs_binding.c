@@ -14,6 +14,7 @@ JSValue qjs_new_float64(double value) { return JS_NewFloat64(NULL, value); }
 double qjs_get_float64(JSValue v) { return JS_VALUE_GET_FLOAT64(v); }
 JSValue qjs_dup_value(JSContext *ctx, JSValue v) { return JS_DupValue(ctx, v); }
 void qjs_free_value(JSContext *ctx, JSValue v) { JS_FreeValue(ctx, v); }
+void qjs_free_value_rt(JSRuntime *rt, JSValue v) { JS_FreeValueRT(rt, v); }
 JSValue qjs_undefined(void) { return JS_UNDEFINED; }
 JSValue qjs_null(void) { return JS_NULL; }
 

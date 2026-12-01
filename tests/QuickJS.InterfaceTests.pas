@@ -10,6 +10,10 @@ type
   TQuickJSInterfaceTests = class
   public
     [TearDown] procedure CheckRuntimeOwnership;
+    [Test] procedure StrictJsonUsesIntrinsicsAndPreservesErrors;
+    [Test] procedure PromiseInterfacesPreserveIdentityAndJobBudget;
+    [Test] procedure JobBudgetAlternatesDeliveriesAndNativeReactions;
+    [Test] procedure DeliveryFailureReleasesResourcesAndQueueRecovers;
     [Test] procedure EveryFactoryProductHasStableIUnknown;
     [Test] procedure ValuesRetainContextAndRuntime;
     [Test] procedure NativeJsxUsesGlobalFactoryAndLocalComponent;
@@ -99,6 +103,113 @@ procedure TQuickJSInterfaceTests.CheckRuntimeOwnership;
 begin
   // The port refuses shutdown while a test still retains any native runtime.
   QuickJSFactory.Platform.Finalize;
+end;
+
+procedure TQuickJSInterfaceTests.StrictJsonUsesIntrinsicsAndPreservesErrors;
+var
+  ctx: IJSContext;
+  json: IJSJson;
+  v: IJSValue;
+  txt: string;
+begin
+  ctx := QuickJSFactory.NewContext;
+  json := ctx as IJSJson;
+  ctx.Eval('globalThis.JSON = null');
+  v := json.Parse('"\u0000\u03a9"');
+  Assert.AreEqual(#0 + Char($03A9), v.AsString);
+  Assert.IsTrue(json.TryStringify(json.Parse('null'), txt));
+  Assert.AreEqual('null', txt);
+  Assert.IsFalse(json.TryStringify(ctx.Undefined, txt));
+  Assert.AreEqual('', txt);
+  Assert.WillRaise(procedure begin json.Parse('{"a":}', 'bad.json'); end, EQuickJSScript);
+  Assert.WillRaise(procedure begin json.Parse('null' + #0 + 'true'); end, EQuickJSScript);
+  Assert.WillRaise(procedure begin json.TryStringify(ctx.Eval('({toJSON(){throw Error("bad")}})'), txt); end, EQuickJSScript);
+  Assert.IsTrue(json.TryStringify(json.Parse('"' + Char($03A9) + '"'), txt));
+  Assert.AreEqual('"' + Char($03A9) + '"', txt);
+end;
+
+procedure TQuickJSInterfaceTests.JobBudgetAlternatesDeliveriesAndNativeReactions;
+var
+  ctx: IJSContext;
+  a, b: IJSDeferred;
+  p, q: IJSValue;
+  jobs: IJSRuntimeJobs;
+begin
+  ctx := QuickJSFactory.NewContext;
+  a := (ctx as IJSPromiseContext).NewDeferred(p);
+  b := (ctx as IJSPromiseContext).NewDeferred(q);
+  ctx.SetGlobalProperty('p', p);
+  ctx.SetGlobalProperty('q', q);
+  ctx.Eval('globalThis.log=[]; p.then(v=>log.push(v)); q.then(v=>log.push(v))');
+  Assert.IsTrue(a.Resolve('a'));
+  Assert.IsTrue(b.Resolve('b'));
+  jobs := ctx.Runtime as IJSRuntimeJobs;
+  Assert.AreEqual(1, jobs.RunJobs(1));
+  Assert.IsTrue(a.State = dsDelivered);
+  Assert.IsTrue(b.State = dsQueued);
+  Assert.AreEqual(1, jobs.RunJobs(1));
+  Assert.AreEqual('a', ctx.Eval('log.join("")').AsString);
+  Assert.IsTrue(b.State = dsQueued);
+  Assert.AreEqual(2, ctx.Runtime.RunJobs);
+  Assert.AreEqual('ab', ctx.Eval('log.join("")').AsString);
+end;
+
+procedure TQuickJSInterfaceTests.DeliveryFailureReleasesResourcesAndQueueRecovers;
+var
+  ctx: IJSContext;
+  failed, next: IJSDeferred;
+  p, q, value: IJSValue;
+begin
+  ctx := QuickJSFactory.NewContext;
+  failed := (ctx as IJSPromiseContext).NewDeferred(p);
+  next := (ctx as IJSPromiseContext).NewDeferred(q);
+  Assert.IsTrue(failed.Resolve(StringOfChar('x', 1024 * 1024)));
+  Assert.IsTrue(next.Resolve(42));
+  ctx.Runtime.SetMemoryLimit(1);
+  try
+    Assert.WillRaise(procedure begin ctx.Runtime.RunJobs; end, EQuickJSScript);
+  finally
+    ctx.Runtime.SetMemoryLimit(0);
+  end;
+  Assert.IsTrue(failed.State = dsFailed);
+  Assert.IsTrue((p as IJSPromise).State = psPending);
+  Assert.AreEqual(1, ctx.Runtime.RunJobs);
+  Assert.IsTrue((q as IJSPromise).TryGetSettlement(value));
+  Assert.AreEqual(42, value.AsInteger);
+end;
+
+procedure TQuickJSInterfaceTests.PromiseInterfacesPreserveIdentityAndJobBudget;
+var
+  ctx, foreign: IJSContext;
+  v, reason, pending: IJSValue;
+  ticket: IJSDeferred;
+  promise: IJSPromise;
+  jobs: IJSRuntimeJobs;
+begin
+  ctx := QuickJSFactory.NewContext;
+  foreign := QuickJSFactory.NewContext;
+  jobs := ctx.Runtime as IJSRuntimeJobs;
+  CheckIdentity(jobs, IJSRuntimeJobs);
+  CheckIdentity(ctx as IJSJson, IJSContext);
+  CheckIdentity(ctx as IJSPromiseContext, IJSContext);
+  ticket := (ctx as IJSPromiseContext).NewDeferred(v);
+  CheckIdentity(ticket, IJSDeferred);
+  CheckIdentity(v, IJSPromise);
+  Assert.IsFalse(Supports(ctx.NewObject, IJSPromise));
+  Assert.WillRaise(procedure begin ticket.Resolve(foreign.Null); end, EQuickJS);
+  Assert.IsTrue(ticket.State = dsPending);
+  Assert.IsTrue(ticket.Reject(ctx.Undefined));
+  Assert.IsFalse(ticket.Resolve('late'));
+  promise := v as IJSPromise;
+  Assert.IsFalse(promise.TryGetSettlement(reason));
+  Assert.WillRaise(procedure begin jobs.RunJobs(-1); end, EArgumentOutOfRangeException);
+  Assert.AreEqual(1, jobs.RunJobs(1));
+  Assert.IsTrue(promise.State = psRejected);
+  Assert.IsTrue(promise.TryGetSettlement(reason));
+  Assert.IsTrue(reason.IsUndefined);
+  pending := ctx.Eval('new Promise(()=>{})');
+  Assert.AreEqual(0, jobs.RunJobs(8));
+  Assert.IsTrue((pending as IJSPromise).State = psPending);
 end;
 
 procedure TQuickJSInterfaceTests.EveryFactoryProductHasStableIUnknown;

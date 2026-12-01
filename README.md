@@ -190,6 +190,76 @@ context can deadlock.
 contexts. Destroying a context cancels its remaining jobs. Call `RunJobs` before
 releasing that context if the jobs need to finish.
 
+## Promises and worker delivery
+
+Use `IJSPromiseContext` on a context to create a native Promise. `NewDeferred`
+returns an `IJSDeferred` ticket and writes the JS value to a separate `out`
+parameter. Keep the JS value on the consumer side. Hand the ticket to a worker.
+`Resolve` accepts a Delphi string, an `Int64` as a JavaScript Number, or a
+same-runtime `IJSValue`. `Reject` accepts text or a same-runtime JS value.
+Retain an existing value in the worker's own interface variable when passing it.
+The queue preserves JS object identity across contexts on the same heap.
+A queued JS payload retains its native value. Keep its originating Delphi
+context alive separately if its callbacks or pending jobs must still run.
+
+```pascal
+Ticket := (Ctx as IJSPromiseContext).NewDeferred(Promise);
+Ctx.SetGlobalProperty('answer', Promise);
+// Worker thread, with its own reference to Ticket
+Accepted := Ticket.Resolve(42);
+// Owning thread, or inside Shared.Execute
+Ctx.Runtime.RunJobs;
+```
+
+**Submission and delivery.** The first successful submission returns `True`
+and sets the ticket to `dsQueued`. Subsequent calls return `False`. Producers
+use a mailbox lock independent of the engine and return immediately after
+enqueueing. The runtime pump invokes the resolving function in the destination
+context, then JS runs its reactions as microtasks. A delivered resolver can
+adopt a still-pending thenable. Inspect `IJSPromise.State` and
+`TryGetSettlement` for the actual JS result, including a rejection reason
+or a fulfilled `undefined`. A native error during delivery sets `dsFailed`
+and propagates on the pumping thread.
+
+**Integrating the pump.** Obtain `IJSRuntimeJobs` from the runtime.
+`WaitForDelivery(TimeoutMs)` waits for host work and returns false at timeout
+or when all context delivery channels are closed. A context with no deferred
+operations still has an open channel until closure. Native JS jobs do not signal
+this wait. Call `RunJobs(Budget)` regularly from the owning thread or a shared
+`Execute` transaction. It alternates host FIFO deliveries and native jobs
+when both are ready. Cleanup of an abandoned ticket counts as one delivery.
+Zero and nested pumps return zero. A budget counts dispatches, and the runtime
+interrupt handler can limit a long individual script. For shared contexts, wait
+outside `Execute` so another thread can run the pump or initiate shutdown.
+
+**Closing a context.** `IJSPromiseContext.CloseDeliveries` is idempotent and
+runs in the context's execution scope. Final release of the context performs
+the same shutdown automatically. The close operation discards unclaimed
+requests, releases their payloads and resolver references, and sets their
+tickets to `dsClosed`. A late submission returns `False` and `NewDeferred`
+raises `EQuickJS`. A call already claimed by the pump completes, including
+when its thenable getter closes the channel. Discarding a delivery leaves
+its still-observable JS Promise pending and executes no rejection handler.
+To report cancellation to JS, explicitly reject and pump before closing.
+Sibling contexts keep their own channels. The ticket can outlive both context
+and runtime. Ordinary managed JS values, including the separate Promise
+returned by `NewDeferred`, retain their context as usual. Dropping an
+unsubmitted ticket schedules release of its resolving functions at the next
+pump or shutdown.
+
+The [worker example](examples/promises/worker_promise.dpr) sends JSON text
+from a worker and reads the fulfilled value on the owner.
+
+## Strict JSON
+
+Query the context for `IJSJson`. `Parse(Text, SourceName)` accepts a complete
+JSON document. `TryStringify(Value, Text)` returns true for valid JSON text,
+including `null`, or false with empty output when the top-level value has no
+JSON representation. Parsing errors, cycles and throwing JS hooks propagate
+as `EQuickJSScript`. Both methods use the native intrinsics and preserve JS
+number precision rules. Use `Serialize` and `Deserialize` for QuickJS binary
+data.
+
 ## Debugger
 
 Attach one debugger per context. The debugger retains the context. Enable it

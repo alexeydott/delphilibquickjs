@@ -287,6 +287,19 @@ procedure JS_FreeCString(ctx: PJSContext; ptr: PAnsiChar); cdecl; external name 
 /// <summary>Releases one owned native value using the engine reference-counting API.</summary>
 procedure qjs_free_value(ctx: PJSContext; v: JSValue); cdecl; external name JS_SYM_PREFIX + 'qjs_free_value';
 
+/// <summary>Releases an owned reference on its heap independently of the originating context.</summary>
+procedure qjs_free_value_rt(rt: PJSRuntime; v: JSValue); cdecl; external name JS_SYM_PREFIX + 'qjs_free_value_rt';
+/// <summary>Creates a native Promise and writes two owned resolving functions on success.</summary>
+function JS_NewPromiseCapability(ctx: PJSContext; functions: PJSValue): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_NewPromiseCapability';
+/// <summary>Returns -1 for a non-Promise or the native pending, fulfilled or rejected state.</summary>
+function JS_PromiseState(ctx: PJSContext; v: JSValue): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_PromiseState';
+/// <summary>Returns an owned reference to a Promise's fulfillment value or rejection reason.</summary>
+function JS_PromiseResult(ctx: PJSContext; v: JSValue): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_PromiseResult';
+/// <summary>Parses strict JSON from a NUL-terminated UTF-8 buffer with explicit byte length.</summary>
+function JS_ParseJSON(ctx: PJSContext; buf: PAnsiChar; len: NativeUInt; filename: PAnsiChar): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_ParseJSON';
+/// <summary>Returns JSON text, undefined or an exception, using the intrinsic serializer.</summary>
+function JS_JSONStringify(ctx: PJSContext; v, replacer, space: JSValue): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_JSONStringify';
+
 // --- host port ABI (ports/qjs_port.h), the object is linked above -----------
 /// <summary>installs the host callbacks; 0 on success, -1 on a bad table</summary>
 function qjs_port_init(host: Pointer): Integer; cdecl; external name JS_SYM_PREFIX + 'qjs_port_init';

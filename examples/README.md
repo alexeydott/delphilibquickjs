@@ -21,6 +21,13 @@ architectures are produced by `scripts/build.py`.
 Factory creation, an IUnknown round trip using Supports, evaluation, a Delphi callback, console capture, script errors, the promise job
 queue and an ES module supplied by a Delphi loader.
 
+## promises
+
+`promises/worker_promise.dpr` resolves a native Promise directly from a Delphi
+worker. The owner waits on the runtime mailbox, runs the jobs, and checks that
+the JS reaction produced 42. The example closes its delivery channel before
+releasing the worker and context.
+
 ## rtti
 
 `rtti/rtti_demo.dpr` publishes an `IGreeting` backed by Delphi's

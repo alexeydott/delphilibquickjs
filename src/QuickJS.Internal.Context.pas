@@ -160,8 +160,8 @@ type
     procedure SetMaxStackSize(Bytes: NativeUInt);
     /// <summary>runs one garbage collection pass over the heap</summary>
     procedure RunGC;
-    /// <summary>runs pending promise jobs; returns the number of jobs executed</summary>
-    function RunJobs: Integer;
+    /// <summary>Runs at most MaxJobs native jobs on this heap and returns the count.</summary>
+    function RunJobs(MaxJobs: Integer = MaxInt): Integer;
     /// <summary>abort a long running script: the callback is polled by the engine</summary>
     procedure SetInterruptHandler(const Callback: TJSInterruptEvent);
     /// <summary>creates a context owned by this runtime</summary>
@@ -215,6 +215,8 @@ type
     procedure ReleaseCallbackSlot(Slot: PQJSCallbackSlot);
     function InstallConsoleModule: TJSValue;
   public
+    /// <summary>Serializes with the intrinsic JSON encoder and tracks JS callbacks as active execution.</summary>
+    function Stringify(const Value: TJSValue; out Text: string): Boolean;
     /// <summary>attaches to an existing runtime (the caller keeps its ownership)</summary>
     constructor Create(ARuntime: TJSRuntime); overload;
     /// <summary>creates a private runtime owned by this context</summary>
@@ -823,7 +825,7 @@ begin
   Result := FRunningJobs > 0;
 end;
 
-function TJSRuntime.RunJobs: Integer;
+function TJSRuntime.RunJobs(MaxJobs: Integer): Integer;
 var
   ctx: PJSContext;
   status: Integer;
@@ -834,7 +836,7 @@ begin
   Result := 0;
   Inc(FRunningJobs);
   try
-    while True do
+    while Result < MaxJobs do
     begin
       ctx := JS_PeekPendingJobContext(FHandle);
       if ctx = nil then
@@ -1322,6 +1324,26 @@ begin
   Result := TJSValue.Wrap(JS_NewStringLen(FHandle, PAnsiChar(text), Length(text)));
   if Result.IsException then
     CheckPending;
+end;
+
+function TJSContext.Stringify(const Value: TJSValue; out Text: string): Boolean;
+var
+  encoded: TJSValue;
+begin
+  GetHandle;
+  EnterRun;
+  try
+    encoded := TJSValue.Wrap(JS_JSONStringify(FHandle, Value.Raw, qjs_undefined, qjs_undefined));
+    if encoded.IsException then CheckPending('JSON.stringify');
+    try
+      Result := not encoded.IsUndefined;
+      if Result then Text := encoded.AsString(Self) else Text := '';
+    finally
+      encoded.Release(Self);
+    end;
+  finally
+    LeaveRun;
+  end;
 end;
 
 function TJSContext.Call(const FunctionValue: TJSValue;
