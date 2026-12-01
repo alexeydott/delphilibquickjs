@@ -436,8 +436,10 @@ including when `Eval` compiles and executes in a single call. The copied map
 includes positions inside functions that have yet to run. `TryGetSource`
 retrieves a map already published to this debugger. Each compilation gets its
 own ID, even if the same name is used again. Deserializing compiled code gets
-a new ID. An already instrumented compiled value publishes its map on
-`EvalCompiled` if the debugger attachment has changed.
+a new ID. After reattaching to an instrumented context, `EvalCompiled` or the
+first precise position reached in a surviving handler republishes the full map
+with its existing ID. `OnSource` can bind breakpoints before the first precise
+position is delivered, even after the top-level compiled value has been freed.
 
 The engine writes executable bytecode version 7 and can load version 6 from
 the previous build. Recompile scripts from source to apply the updated class

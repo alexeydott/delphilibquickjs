@@ -43,6 +43,7 @@ type
     [Test] procedure StackIndicesIncludeNativeFrames;
     [Test] procedure LiveInspectionRejectsForeignThreadAndExpiredStop;
     [Test] procedure CallbackCanReleaseDebuggerAndContextAndReattach;
+    [Test] procedure ReattachRestoresSourceMapsAndBreakpointsForRetainedHandlers;
     [Test] procedure ReadsDataWrittenBeforeDebuggerBytecodeChange;
     [Test] procedure UnknownSerializedVersionFailsAndReaderRecovers;
   end;
@@ -921,6 +922,146 @@ begin
   Assert.AreEqual(42, FContext.Eval('debugger; 42;', 'reattach.js').AsInteger);
   CheckCallbacks;
   Assert.AreEqual(2, Stops);
+end;
+
+function SourceIndex(const Maps: array of TJSDebugSource; SourceId: UInt64): Integer;
+var
+  MapIndex: Integer;
+begin
+  for MapIndex := Low(Maps) to High(Maps) do
+    if Maps[MapIndex].Id = SourceId then Exit(MapIndex);
+  Assert.Fail('The retained function reported a different compilation ID');
+  Result := -1;
+end;
+
+procedure TQuickJSDebuggerTests.ReattachRestoresSourceMapsAndBreakpointsForRetainedHandlers;
+const
+  PageName = 'page.js';
+  Scripts: array[0..1] of string = (
+    'globalThis.firstInit = (globalThis.firstInit || 0) + 1;'#10 +
+    '(function onClick() {'#10 +
+    '  debugger;'#10 +
+    '  return 17;'#10 +
+    '});',
+    'globalThis.secondInit = (globalThis.secondInit || 0) + 1;'#10 +
+    '(function onClick() {'#10 +
+    '  return 23;'#10 +
+    '});');
+  ReturnLines: array[0..1] of Integer = (4, 3);
+  ReturnValues: array[0..1] of Integer = (17, 23);
+var
+  Handlers: array[0..1] of IJSValue;
+  OriginalMaps: array[0..1] of TJSDebugSource;
+  Publications, BreakpointHits: array[0..1] of Integer;
+  Compilations, StatementHits, Index, CallNumber: Integer;
+
+  function RetainHandler(const Source: string): IJSValue;
+  var
+    Code: IJSValue;
+  begin
+    Code := FContext.Compile(Source, PageName);
+    Result := FContext.EvalCompiled(Code);
+  end;
+
+begin
+  Compilations := 0;
+  StatementHits := 0;
+  for Index := Low(Handlers) to High(Handlers) do
+  begin
+    Publications[Index] := 0;
+    BreakpointHits[Index] := 0;
+  end;
+  WatchSources(procedure(const Sender: IJSDebuggerEx; const Source: TJSDebugSource)
+    begin
+      Assert.AreEqual(PageName, Source.FileName);
+      Assert.IsTrue(Compilations <= High(OriginalMaps));
+      OriginalMaps[Compilations] := Source;
+      Inc(Compilations);
+    end);
+  WatchStops(procedure(const Sender: IJSDebuggerEx; const Stop: TJSDebugStop)
+    begin
+      Assert.AreEqual(Ord(jdrDebuggerStatement), Ord(Stop.Reason));
+      CheckPosition(Stop.Position, OriginalMaps[0].Id, 3, 3);
+      Inc(StatementHits);
+    end);
+  for Index := Low(Handlers) to High(Handlers) do
+  begin
+    Handlers[Index] := RetainHandler(Scripts[Index]);
+    Assert.AreEqual(ReturnValues[Index], FContext.Call(Handlers[Index], []).AsInteger);
+  end;
+  CheckCallbacks;
+  Assert.AreEqual(2, Compilations);
+  Assert.IsTrue(OriginalMaps[0].Id <> OriginalMaps[1].Id);
+  Assert.AreEqual(1, StatementHits);
+
+  FDebugger.OnSource := nil;
+  FDebugger.OnStop := nil;
+  FDebugger := nil;
+  FLegacy := nil;
+  FContext.Runtime.RunGC;
+
+  StatementHits := 0;
+  FLegacy := QuickJSFactory.NewDebugger(FContext);
+  Assert.IsTrue(Supports(FLegacy, IJSDebuggerEx, FDebugger));
+  WatchSources(procedure(const Sender: IJSDebuggerEx; const Source: TJSDebugSource)
+    var
+      MapIndex, Point: Integer;
+      Expected: TJSDebugPosition;
+    begin
+      MapIndex := SourceIndex(OriginalMaps, Source.Id);
+      Inc(Publications[MapIndex]);
+      Assert.AreEqual(PageName, Source.FileName);
+      Assert.AreEqual(Length(OriginalMaps[MapIndex].Positions), Length(Source.Positions),
+        'Reattachment must publish the whole map, including the top-level code');
+      for Point := 0 to High(Source.Positions) do
+      begin
+        Expected := OriginalMaps[MapIndex].Positions[Point];
+        CheckPosition(Source.Positions[Point], Expected.SourceId, Expected.Line, Expected.Column);
+        Assert.IsTrue(Source.Positions[Point].IsDebuggerStatement = Expected.IsDebuggerStatement);
+      end;
+      Bind(Source, ReturnLines[MapIndex], 3);
+    end);
+  WatchPositions(function(const Sender: IJSDebuggerEx; const Stop: TJSDebugStop): Boolean
+    var
+      Source: TJSDebugSource;
+    begin
+      Assert.IsTrue(Sender.TryGetSource(Stop.Position.SourceId, Source),
+        'The source map must be available before delivering the first retained handler position');
+      Assert.AreEqual(1, Publications[SourceIndex(OriginalMaps, Source.Id)]);
+      Result := False;
+    end);
+  WatchStops(procedure(const Sender: IJSDebuggerEx; const Stop: TJSDebugStop)
+    var
+      MapIndex: Integer;
+    begin
+      MapIndex := SourceIndex(OriginalMaps, Stop.Position.SourceId);
+      Assert.AreEqual(PageName, Stop.FileName);
+      if Stop.Reason = jdrDebuggerStatement then
+      begin
+        CheckPosition(Stop.Position, OriginalMaps[0].Id, 3, 3);
+        Inc(StatementHits);
+      end
+      else
+      begin
+        Assert.AreEqual(Ord(jdrBreakpoint), Ord(Stop.Reason));
+        CheckPosition(Stop.Position, OriginalMaps[MapIndex].Id, ReturnLines[MapIndex], 3);
+        Inc(BreakpointHits[MapIndex]);
+      end;
+    end);
+  FLegacy.Enable;
+  for CallNumber := 1 to 2 do
+    for Index := Low(Handlers) to High(Handlers) do
+      Assert.AreEqual(ReturnValues[Index], FContext.Call(Handlers[Index], []).AsInteger);
+
+  CheckCallbacks;
+  Assert.AreEqual(2, StatementHits);
+  for Index := Low(Handlers) to High(Handlers) do
+  begin
+    Assert.AreEqual(1, Publications[Index], 'Each live source must be published once per attachment');
+    Assert.AreEqual(2, BreakpointHits[Index], 'Both calls must hit the exact bound position');
+  end;
+  Assert.AreEqual(1, FContext.GetGlobalProperty('firstInit').AsInteger);
+  Assert.AreEqual(1, FContext.GetGlobalProperty('secondInit').AsInteger);
 end;
 
 procedure TQuickJSDebuggerTests.DisablingAtBreakpointSuppressesPauseAndSubsequentHooks;
