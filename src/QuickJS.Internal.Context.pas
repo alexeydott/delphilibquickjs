@@ -1051,6 +1051,7 @@ destructor TJSContext.Destroy;
 var
   rt: TJSRuntime;
   i: Integer;
+  fp: TQJSFloatingPointScope;
 begin
   rt := FRuntime;
   if FDebugger <> nil then
@@ -1060,7 +1061,12 @@ begin
     // the engine context is still alive here, so hooks may still call the API
     for i := 0 to FFinalizers.Count - 1 do
       try
-        FFinalizers[i]();
+        fp.EnterHost;
+        try
+          FFinalizers[i]();
+        finally
+          fp.Leave;
+        end;
       except
         // a hook must never break the teardown of the context
       end;
