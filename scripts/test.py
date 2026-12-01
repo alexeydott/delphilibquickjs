@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Builds the engine objects and runs the Delphi test suites.
+
+End-to-end check of the binding, standard library only:
+
+    .venv/Scripts/python scripts/test.py              # everything
+    .venv/Scripts/python scripts/test.py -a win64     # one target
+    .venv/Scripts/python scripts/test.py --skip-build # reuse lib/
+    .venv/Scripts/python scripts/test.py -k smoke     # one suite
+
+Steps: scripts/build.py (COFF objects into lib/), then for every target
+architecture compile and run
+
+  * tests/smoke/qjs_smoke.dpr   - console smoke test, no framework
+  * tests/dunitx/qjs_tests.dpr  - DUnitX fixtures over the public API
+  * tests/heap/qjs_heap.dpr     - live heap checks in a separate process
+  * tests/fuzz/qjs_fuzz.dpr     - seeded API and guarded allocation checks
+
+Executables and .dcu files go to build/test/<arch>/, so the source tree
+stays clean.  The exit status is 0 only when every suite passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from check_xmldoc import BINDING_UNITS, check as check_xmldoc
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD = ROOT / "build"
+OUTROOT = BUILD / "test"
+
+DCC_ENV = {"win32": "QJS_DCC32", "win64": "QJS_DCC64"}
+DCC_ROOTS = [
+    r"D:\Embarcadero RAD Studio\*\bin",
+    r"C:\Program Files (x86)\Embarcadero\Studio\*\bin",
+    r"C:\Program Files\Embarcadero\Studio\*\bin",
+]
+DCC_NAMES = {"win32": "dcc32.exe", "win64": "dcc64.exe"}
+
+SUITES = {
+    "fuzz": ROOT / "tests" / "fuzz" / "qjs_fuzz.dpr",
+    "heap": ROOT / "tests" / "heap" / "qjs_heap.dpr",
+    "smoke": ROOT / "tests" / "smoke" / "qjs_smoke.dpr",
+    "dunitx": ROOT / "tests" / "dunitx" / "qjs_tests.dpr",
+}
+
+DUNITX_SUMMARY = re.compile(
+    r"(\d+) run, (\d+) passed, (\d+) failed, (\d+) ignored")
+DUNITX_ERRORED = re.compile(r"Tests Errored\s*:\s*(\d+)")
+
+
+def die(message: str) -> "NoReturn":
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def find_dcc(arch: str) -> Path:
+    env = os.environ.get(DCC_ENV[arch])
+    if env:
+        path = Path(env)
+        if not path.is_file():
+            die(f"{DCC_ENV[arch]} points to a missing file: {path}")
+        return path
+    name = DCC_NAMES[arch]
+    found = None
+    for pattern in DCC_ROOTS:
+        matches = sorted(glob.glob(str(Path(pattern) / name)))
+        if matches:
+            found = matches[-1]  # newest Studio version sorts last
+    if not found:
+        die(f"{name} not found; set {DCC_ENV[arch]} to its full path")
+    return Path(found)
+
+
+def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=str(cwd) if cwd else None,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace")
+
+
+def build_engine(args: argparse.Namespace) -> bool:
+    cmd = [sys.executable, str(ROOT / "scripts" / "build.py"),
+           "-a", ",".join(args.archs), "-j", str(args.jobs)]
+    if args.cc:
+        cmd += ["--cc", args.cc]
+    if args.verbose:
+        cmd.append("-v")
+    print(f"==> engine: {' '.join(cmd[1:])}")
+    result = run(cmd, cwd=ROOT)
+    if args.verbose or result.returncode != 0:
+        print(result.stdout.rstrip())
+    if result.returncode != 0:
+        print("engine build FAILED")
+        return False
+    last = [ln for ln in result.stdout.splitlines() if ln.strip()]
+    print(result.stdout.rstrip() if args.verbose else
+          (last[-1] if last else "ok"))
+    return True
+
+
+def compile_project(arch: str, dcc: Path, dpr: Path, outdir: Path) -> bool:
+    outdir.mkdir(parents=True, exist_ok=True)
+    dcudir = outdir / "dcu"
+    dcudir.mkdir(exist_ok=True)
+    cmd = [str(dcc), "-B", "-Q", "-U" + str(ROOT / "src"),
+           "-E" + str(outdir), "-N" + str(dcudir), str(dpr)]
+    docs = outdir / "xmldoc"
+    if dpr == SUITES["dunitx"]:
+        docs.mkdir(exist_ok=True)
+        for unit in BINDING_UNITS:
+            (docs / f"{unit}.xml").unlink(missing_ok=True)
+        cmd[1:1] = ["--doc", "-NX" + str(docs)]
+    result = run(cmd, cwd=dpr.parent)
+    if result.returncode != 0:
+        print(result.stdout.rstrip())
+        return False
+    if dpr == SUITES["dunitx"]:
+        return check_xmldoc(docs, restore_rtl_aliases=True)
+    return True
+
+
+def check_smoke(text: str, code: int) -> bool:
+    return code == 0 and "ALL SMOKE TESTS PASSED" in text
+
+
+def check_dunitx(text: str, code: int) -> bool:
+    match = DUNITX_SUMMARY.search(text)
+    if not match:
+        return False
+    errored = DUNITX_ERRORED.search(text)
+    if errored and int(errored.group(1)) != 0:
+        return False
+    run_, passed, failed, _ = (int(g) for g in match.groups())
+    return code == 0 and run_ > 0 and failed == 0 and passed == run_
+
+
+def check_heap(text: str, code: int) -> bool:
+    return code == 0 and "HEAP CHECK PASSED" in text
+
+
+def check_fuzz(text: str, code: int) -> bool:
+    return code == 0 and "FUZZ CHECK PASSED" in text
+
+
+CHECKS = {"smoke": check_smoke, "dunitx": check_dunitx, "heap": check_heap, "fuzz": check_fuzz}
+
+
+def run_suite(arch: str, name: str, dcc: Path) -> bool:
+    dpr = SUITES[name]
+    outdir = OUTROOT / arch
+    print(f"==> {arch} {name}: compiling")
+    if not compile_project(arch, dcc, dpr, outdir):
+        print(f"{arch} {name}: COMPILATION FAILED")
+        return False
+    exe = outdir / (dpr.stem + ".exe")
+    if not exe.is_file():
+        print(f"{arch} {name}: {exe.name} was not produced")
+        return False
+    try:
+        result = subprocess.run([str(exe)], cwd=outdir, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                timeout=120)
+    except subprocess.TimeoutExpired:
+        print(f"{arch} {name}: TIMEOUT (120 s)")
+        return False
+    ok = CHECKS[name](result.stdout, result.returncode)
+    lines = [ln for ln in (result.stdout + result.stderr).splitlines() if ln.strip()]
+    tail = lines[-3:] if ok else lines[-40:]
+    for line in tail:
+        print(f"    {line}")
+    print(f"{arch} {name}: {'PASS' if ok else 'FAIL'} (exit {result.returncode})")
+    return ok
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-a", "--arch", default="win32,win64",
+                    help="comma separated targets (default: win32,win64)")
+    ap.add_argument("-k", "--suite", default="smoke,dunitx,heap,fuzz",
+                    help="comma separated suites (default: smoke,dunitx,heap,fuzz)")
+    ap.add_argument("--cc", default=None, help="C compiler for the engine build")
+    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
+    ap.add_argument("--skip-build", action="store_true",
+                    help="use the objects already in lib/")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    args.archs = [a.strip() for a in args.arch.split(",") if a.strip()]
+    suites = [s.strip() for s in args.suite.split(",") if s.strip()]
+    if not args.archs or not suites:
+        die("at least one architecture and suite are required")
+    for arch in args.archs:
+        if arch not in DCC_NAMES:
+            die(f"unknown arch {arch} (expected win32 or win64)")
+    for suite in suites:
+        if suite not in SUITES:
+            die(f"unknown suite {suite} (expected smoke, dunitx, heap or fuzz)")
+
+    if not args.skip_build:
+        if not build_engine(args):
+            print("\nRESULT: engine build failed")
+            return 1
+
+    results: dict[tuple[str, str], bool] = {}
+    for arch in args.archs:
+        dcc = find_dcc(arch)
+        print(f"==> {arch}: {dcc}")
+        for suite in suites:
+            results[(arch, suite)] = run_suite(arch, suite, dcc)
+
+    failed = [f"{a}/{s}" for (a, s), ok in results.items() if not ok]
+    total = len(results)
+    print(f"\nRESULT: {total - len(failed)}/{total} suites passed")
+    if failed:
+        print("  failed: " + ", ".join(failed))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

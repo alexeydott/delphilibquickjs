@@ -1,0 +1,1627 @@
+/// <summary>Reference-counted Delphi interfaces for QuickJS on Windows.</summary>
+/// <remarks>Managed values retain their context. Contexts retain their runtime.
+/// A shared runtime executes JavaScript only inside IJSSharedContext.Execute.</remarks>
+unit QuickJS;
+
+interface
+
+uses
+  System.SysUtils, QuickJS.Types;
+
+type
+  /// <summary>Immutable exception details that remain available after the Delphi exception handler returns.</summary>
+  IJSErrorInfo = QuickJS.Types.IJSErrorInfo;
+  /// <summary>Base exception for errors reported by the binding. Its Info property retains a diagnostic snapshot.</summary>
+  EQuickJS = QuickJS.Types.EQuickJS;
+  /// <summary>An uncaught JavaScript exception surfaced by a managed engine call.</summary>
+  EQuickJSScript = QuickJS.Types.EQuickJSScript;
+  /// <summary>Exception type reserved for fatal QuickJS conditions. The native port handles fatal events through TQJSFatalEvent.</summary>
+  EQuickJSFatal = QuickJS.Types.EQuickJSFatal;
+  /// <summary>QuickJS value categories reported by IJSValue.Kind, including internal engine tags.</summary>
+  TJSValueKind = QuickJS.Types.TJSValueKind;
+  /// <summary>Polled during execution. Return True to interrupt the active run.</summary>
+  TJSInterruptEvent = QuickJS.Types.TJSInterruptEvent;
+  /// <summary>Supplies ES module source for ModuleName. Set Source and return True on success.</summary>
+  TJSModuleLoader = QuickJS.Types.TJSModuleLoader;
+  /// <summary>Receives a console level and the space-separated text of the arguments on the executing thread.</summary>
+  TJSConsoleEvent = QuickJS.Types.TJSConsoleEvent;
+  /// <summary>Called during context teardown, before the native context is freed. Avoid retaining the owning context.</summary>
+  TQJSContextFinalizer = QuickJS.Types.TQJSContextFinalizer;
+  /// <summary>Severity passed to the process-wide native log handler.</summary>
+  TQJSLogLevel = QuickJS.Types.TQJSLogLevel;
+  /// <summary>Receives a native port log message or console output forwarded to the port.</summary>
+  TQJSLogEvent = QuickJS.Types.TQJSLogEvent;
+  /// <summary>Receives a fatal event. Return False for default termination or True to acknowledge an assertion or abort. For an exit event, Line is the exit code and returning True still terminates the process.</summary>
+  TQJSFatalEvent = QuickJS.Types.TQJSFatalEvent;
+
+  IJSValue = interface;
+  IJSRuntime = interface;
+  IJSContext = interface;
+  IJSDebugger = interface;
+  IJSRtti = interface;
+  IJSSharedContext = interface;
+  IJSFactory = interface;
+  IJSPlatform = interface;
+
+  /// <summary>A Delphi function exposed to JavaScript.</summary>
+  /// <remarks>The context, receiver and arguments can be retained. Return nil for
+  /// undefined. Use the supplied Context to avoid retaining the registering context
+  /// through the closure. Unregister callbacks that capture their own heap.</remarks>
+  TJSCallback = reference to function(const Context: IJSContext;
+    const This: IJSValue; const Args: array of IJSValue): IJSValue;
+  /// <summary>Receives a source location on the thread executing JavaScript. Inspect the current frame through Sender during this call.</summary>
+  TJSLineEvent = reference to procedure(const Sender: IJSDebugger;
+    const FileName: string; Line: Integer; PC: Pointer);
+
+  /// <summary>A managed reference to a JavaScript value.</summary>
+  IJSValue = interface(IUnknown)
+    ['{C1615D4B-F08E-4B9F-B43D-6D95561C9F11}']
+    /// <summary>Value kind reported by the engine.</summary>
+    function Kind: TJSValueKind;
+    /// <summary>Tests the undefined kind.</summary>
+    function IsUndefined: Boolean;
+    /// <summary>Tests the null kind.</summary>
+    function IsNull: Boolean;
+    /// <summary>Tests the boolean kind.</summary>
+    function IsBoolean: Boolean;
+    /// <summary>Accepts JavaScript numeric values including BigInt.</summary>
+    function IsNumber: Boolean;
+    /// <summary>Tests the string kind.</summary>
+    function IsString: Boolean;
+    /// <summary>Tests the object kind.</summary>
+    function IsObject: Boolean;
+    /// <summary>Tests the exception kind.</summary>
+    function IsException: Boolean;
+    /// <summary>Returns the JavaScript string conversion as Delphi Unicode text.</summary>
+    function AsString: string;
+    /// <summary>Applies the JavaScript signed 32-bit integer conversion.</summary>
+    function AsInteger: Integer;
+    /// <summary>Converts the value through JS_ToInt64.</summary>
+    function AsInt64: Int64;
+    /// <summary>Converts the value through JS_ToFloat64.</summary>
+    function AsDouble: Double;
+    /// <summary>Applies JavaScript truthiness.</summary>
+    function AsBoolean: Boolean;
+    /// <summary>Acquires another engine reference to the same value.</summary>
+    function Clone: IJSValue;
+  end;
+
+  /// <summary>An engine heap and its promise job queue.</summary>
+  IJSRuntime = interface(IUnknown)
+    ['{0A67969A-2D38-4A3A-9B3E-59DE77448D2D}']
+    /// <summary>Creates an isolated global environment on this heap.</summary>
+    function NewContext: IJSContext;
+    /// <summary>Sets the runtime heap limit in bytes. Zero restores an unlimited budget.</summary>
+    procedure SetMemoryLimit(Bytes: NativeUInt);
+    /// <summary>Sets the interpreter stack limit in bytes. Zero restores the 256 KiB default.</summary>
+    procedure SetMaxStackSize(Bytes: NativeUInt);
+    /// <summary>Sets the callback polled by the interpreter.</summary>
+    procedure SetInterruptHandler(const Handler: TJSInterruptEvent);
+    /// <summary>Collects unreferenced JavaScript cycles.</summary>
+    procedure RunGC;
+    /// <summary>Runs queued promise jobs and returns the number executed.</summary>
+    function RunJobs: Integer;
+    /// <summary>Reports whether this runtime is draining jobs.</summary>
+    function GetRunningJobs: Boolean;
+    /// <summary>Returns the current application interrupt handler.</summary>
+    function GetInterruptHandler: TJSInterruptEvent;
+    /// <summary>Number of live contexts on this heap.</summary>
+    function GetContextCount: Integer;
+    /// <summary>Acquires a live context by zero-based index. An invalid index raises EArgumentOutOfRangeException.</summary>
+    function GetContext(Index: Integer): IJSContext;
+    /// <summary>Application interrupt callback currently installed on this runtime.</summary>
+    property InterruptHandler: TJSInterruptEvent read GetInterruptHandler;
+    /// <summary>True while the runtime is draining its job queue.</summary>
+    property RunningJobs: Boolean read GetRunningJobs;
+    /// <summary>Number of live managed contexts on this heap.</summary>
+    property ContextCount: Integer read GetContextCount;
+    /// <summary>Live managed contexts in creation order, indexed from zero.</summary>
+    property Contexts[Index: Integer]: IJSContext read GetContext;
+  end;
+
+  /// <summary>A global environment that retains its owning runtime.</summary>
+  IJSContext = interface(IUnknown)
+    ['{3142295C-A343-47DB-A71E-BB46D6F7C06D}']
+    /// <summary>Evaluates source and returns a managed value. Script errors raise EQuickJSScript.</summary>
+    /// <param name="Source">JavaScript source text.</param>
+    /// <param name="FileName">Source name used in diagnostics and line callbacks.</param>
+    /// <param name="Flags">QuickJS evaluation flags. Use global (0) or module (1) mode.
+    /// Internal eval modes raise EQuickJS before the source runs.</param>
+    function Eval(const Source: string; const FileName: string = 'script.js'; Flags: Integer = 0): IJSValue;
+    /// <summary>Evaluates Source as an ES module. FileName identifies the module in diagnostics and imports.</summary>
+    function EvalModule(const Source: string; const FileName: string = 'module.mjs'): IJSValue;
+    /// <summary>Compiles source for a later EvalCompiled call.</summary>
+    /// <remarks>Flags use the same global and module modes as Eval. Compile adds
+    /// the engine's compile-only flag and reports syntax errors immediately.</remarks>
+    function Compile(const Source, FileName: string; Flags: Integer = 0): IJSValue;
+    /// <summary>Executes the result of Compile on the same runtime and returns the managed evaluation result.</summary>
+    function EvalCompiled(const Code: IJSValue): IJSValue;
+    /// <summary>Returns the global object.</summary>
+    function GetGlobal: IJSValue;
+    /// <summary>Reads the global property named by the full string, including embedded nulls. A missing property yields undefined.</summary>
+    function GetGlobalProperty(const Name: string): IJSValue;
+    /// <summary>Stores a shared reference to a value on the same heap.</summary>
+    procedure SetGlobalProperty(const Name: string; const Value: IJSValue);
+    /// <summary>Assigns a JavaScript string to the named global property. Embedded nulls in either string are preserved.</summary>
+    procedure SetGlobalString(const Name, Value: string);
+    /// <summary>Returns a managed JavaScript object.</summary>
+    function NewObject: IJSValue;
+    /// <summary>Returns a managed JavaScript array.</summary>
+    function NewArray: IJSValue;
+    /// <summary>Returns a managed JavaScript undefined.</summary>
+    function Undefined: IJSValue;
+    /// <summary>Returns a managed JavaScript null.</summary>
+    function Null: IJSValue;
+    /// <summary>Creates a managed JavaScript string from Delphi Unicode text, preserving embedded nulls.</summary>
+    function NewString(Value: string): IJSValue;
+    /// <summary>Creates a JavaScript Number. Use BigInt for exact large integers.</summary>
+    function NewInteger(Value: Int64): IJSValue;
+    /// <summary>Returns the managed JavaScript Boolean for Value.</summary>
+    function NewBoolean(Value: Boolean): IJSValue;
+    /// <summary>Creates a JavaScript Number from the IEEE 754 double.</summary>
+    function NewDouble(Value: Double): IJSValue;
+    /// <summary>Calls Fn with managed arguments. An omitted receiver is undefined.</summary>
+    function Call(const Fn: IJSValue; const Args: array of IJSValue; const ThisValue: IJSValue = nil): IJSValue;
+    /// <summary>Creates a host function retaining Callback and optional Owner until collection. ArgCount (0..255) sets the JS length property. The callback receives the actual arguments supplied by its caller.</summary>
+    function CreateFunction(const Callback: TJSCallback; ArgCount: Integer = 0; const Owner: IInterface = nil): IJSValue;
+    /// <summary>Assigns a host function to a global property. Callback receives the actual arguments; ArgCount sets the advertised arity. Owner is retained while the function lives.</summary>
+    procedure RegisterFunction(const Name: string; const Callback: TJSCallback; ArgCount: Integer = 0; const Owner: IInterface = nil); overload;
+    /// <summary>Assigns a host function to the named property of Parent on the same runtime. The callback receives the receiver as This.</summary>
+    procedure RegisterFunction(const Parent: IJSValue; const Name: string; const Callback: TJSCallback; ArgCount: Integer = 0; const Owner: IInterface = nil); overload;
+    /// <summary>Number of host functions still retained by JavaScript.</summary>
+    function LiveFunctionCount: Integer;
+    /// <summary>Installs the global JavaScript console.</summary>
+    procedure InstallConsole;
+    /// <summary>Replaces the console output handler.</summary>
+    procedure OverrideConsole(const Handler: TJSConsoleEvent);
+    /// <summary>Installs this context as the runtime-wide module source provider. A later installation on a sibling context supersedes it.</summary>
+    procedure SetModuleLoader(const Loader: TJSModuleLoader);
+    /// <summary>Runs Handler during teardown. A handler must not retain its own context.</summary>
+    procedure AddFinalizer(const Handler: TQJSContextFinalizer);
+    /// <summary>Most recent JavaScript error message.</summary>
+    function GetLastError: string;
+    /// <summary>True during a current script, function call or job.</summary>
+    function GetRunning: Boolean;
+    /// <summary>Generation of the most recent run.</summary>
+    function GetRunId: Integer;
+    /// <summary>Generation of the current run, zero when idle.</summary>
+    function GetActiveRunId: Integer;
+    /// <summary>Acquires the parent runtime.</summary>
+    function GetRuntime: IJSRuntime;
+    /// <summary>Copies a same-runtime data value to Delphi-owned bytes using the QuickJS object writer. Functions and compiled bytecode are outside this data format.</summary>
+    function Serialize(const Value: IJSValue): TBytes;
+    /// <summary>Reads QuickJS data produced by Serialize with a compatible engine build. Empty input raises EQuickJS and reader errors raise EQuickJSScript.</summary>
+    function Deserialize(const Data: TBytes): IJSValue;
+    /// <summary>Parent runtime shared by this context and its siblings.</summary>
+    property Runtime: IJSRuntime read GetRuntime;
+    /// <summary>Text of the most recent JavaScript exception.</summary>
+    property LastError: string read GetLastError;
+    /// <summary>True while this context is executing a script, call or promise job.</summary>
+    property Running: Boolean read GetRunning;
+    /// <summary>Generation number of the most recent outer execution.</summary>
+    property RunId: Integer read GetRunId;
+    /// <summary>Generation of the executing script, or zero when idle.</summary>
+    property ActiveRunId: Integer read GetActiveRunId;
+  end;
+
+  /// <summary>Debugger attached to one managed context.</summary>
+  IJSDebugger = interface(IUnknown)
+    ['{AAD06461-5DC6-4D8A-A41A-A1553ED98BBA}']
+    /// <summary>Enables line recording for subsequently compiled code.</summary>
+    procedure Enable;
+    /// <summary>Disables line recording.</summary>
+    procedure Disable;
+    /// <summary>Removes all breakpoints.</summary>
+    procedure ClearBreakpoints;
+    /// <summary>Resumes a paused script from any thread.</summary>
+    procedure Resume;
+    /// <summary>Requests interruption of the active run from any thread.</summary>
+    procedure Abort;
+    /// <summary>Adds a breakpoint at Line. File names match without case sensitivity. An empty FileName matches any file.</summary>
+    procedure AddBreakpoint(const FileName: string; Line: Integer);
+    /// <summary>Whether the last executed line matched a breakpoint.</summary>
+    function BreakpointHit: Boolean;
+    /// <summary>Blocks the calling script thread until Resume, Abort or timeout. Timeout is in milliseconds and defaults to an indefinite wait.</summary>
+    procedure Pause(Timeout: Cardinal = $FFFFFFFF);
+    /// <summary>Call during a line callback to inspect the current stack.</summary>
+    function StackDepth: Integer;
+    /// <summary>Returns the current stack as an array of frames.</summary>
+    function StackTrace: IJSValue;
+    /// <summary>Returns locals for a frame during a line callback.</summary>
+    function Locals(StackIndex: Integer = 0): IJSValue;
+    /// <summary>Returns closures for a frame during a line callback.</summary>
+    function Closures(StackIndex: Integer = 0): IJSValue;
+    /// <summary>Context kept alive by this debugger.</summary>
+    function GetContext: IJSContext;
+    /// <summary>True while line instrumentation is enabled.</summary>
+    function GetEnabled: Boolean;
+    /// <summary>Source name recorded by the most recent line hook.</summary>
+    function GetLastFile: string;
+    /// <summary>Source line recorded by the most recent line hook.</summary>
+    function GetLastLine: Integer;
+    /// <summary>Program counter for the most recent line hook. Inspect only during the callback.</summary>
+    function GetLastPC: Pointer;
+    /// <summary>Number of instrumented line events observed.</summary>
+    function GetHitCount: Integer;
+    /// <summary>Thread-safe indication that the script is waiting for Resume.</summary>
+    function GetPaused: Boolean;
+    /// <summary>Whether a matching breakpoint automatically pauses execution.</summary>
+    function GetPauseOnBreakpoint: Boolean;
+    /// <summary>Automatic breakpoint timeout in milliseconds. Zero waits indefinitely.</summary>
+    function GetPauseTimeout: Cardinal;
+    /// <summary>True if the last pause ended because its timeout expired.</summary>
+    function GetPausedByTimeout: Boolean;
+    /// <summary>Called on the executing thread. Use Sender to inspect the live frame.</summary>
+    function GetOnLine: TJSLineEvent;
+    /// <summary>Called on the executing thread. Use Sender to inspect the live frame.</summary>
+    procedure SetOnLine(const Value: TJSLineEvent);
+    /// <summary>Whether a matching breakpoint automatically pauses execution.</summary>
+    procedure SetPauseOnBreakpoint(const Value: Boolean);
+    /// <summary>Automatic breakpoint timeout in milliseconds. Zero waits indefinitely.</summary>
+    procedure SetPauseTimeout(const Value: Cardinal);
+    /// <summary>Context kept alive by this debugger.</summary>
+    property Context: IJSContext read GetContext;
+    /// <summary>True while line instrumentation is enabled.</summary>
+    property Enabled: Boolean read GetEnabled;
+    /// <summary>Source name recorded by the most recent line hook.</summary>
+    property LastFile: string read GetLastFile;
+    /// <summary>Source line recorded by the most recent line hook.</summary>
+    property LastLine: Integer read GetLastLine;
+    /// <summary>Program counter for the most recent line hook. Inspect only during the callback.</summary>
+    property LastPC: Pointer read GetLastPC;
+    /// <summary>Number of instrumented line events observed.</summary>
+    property HitCount: Integer read GetHitCount;
+    /// <summary>Thread-safe indication that the script is waiting for Resume.</summary>
+    property Paused: Boolean read GetPaused;
+    /// <summary>Whether a matching breakpoint automatically pauses execution.</summary>
+    property PauseOnBreakpoint: Boolean read GetPauseOnBreakpoint write SetPauseOnBreakpoint;
+    /// <summary>Automatic breakpoint timeout in milliseconds. Zero waits indefinitely.</summary>
+    property PauseTimeout: Cardinal read GetPauseTimeout write SetPauseTimeout;
+    /// <summary>True if the last pause ended because its timeout expired.</summary>
+    property PausedByTimeout: Boolean read GetPausedByTimeout;
+    /// <summary>Called on the executing thread. Use Sender to inspect the live frame.</summary>
+    property OnLine: TJSLineEvent read GetOnLine write SetOnLine;
+  end;
+
+  /// <summary>Publishes Delphi objects with extended RTTI.</summary>
+  /// <remarks>Call from the context owner or inside shared Execute. The application
+  /// owns a borrowed TObject. Passing IUnknown retains its implementing Delphi object.</remarks>
+  IJSRtti = interface(IUnknown)
+    ['{AABD4712-F2FE-46E5-9C40-A79CB751FD58}']
+    /// <summary>Publishes the host instance as a global. The host owns its lifetime.</summary>
+    procedure Expose(const Context: IJSContext; Instance: TObject; const Name: string); overload;
+    /// <summary>Publishes a Delphi interface and retains its implementation for live JS wrappers and methods.</summary>
+    procedure Expose(const Context: IJSContext; const Instance: IUnknown; const Name: string); overload;
+    /// <summary>Returns the cached wrapper or creates one.</summary>
+    function Build(const Context: IJSContext; Instance: TObject): IJSValue; overload;
+    /// <summary>Returns a wrapper that retains the Delphi interface, including when an existing borrowed wrapper is reused.</summary>
+    function Build(const Context: IJSContext; const Instance: IUnknown): IJSValue; overload;
+    /// <summary>Evicts the cached identity. Existing wrappers and methods still refer to Instance.</summary>
+    procedure Release(const Context: IJSContext; Instance: TObject); overload;
+    /// <summary>Evicts the cached wrapper for a Delphi interface. Existing JS functions retain their owner.</summary>
+    procedure Release(const Context: IJSContext; const Instance: IUnknown); overload;
+    /// <summary>Evicts every cached identity in this context.</summary>
+    procedure ReleaseAll(const Context: IJSContext);
+  end;
+
+  /// <summary>Serializes transactions on one persistent context.</summary>
+  /// <remarks>Use the supplied context and its values inside Execute. Their final
+  /// references may be released on other threads. Concurrent callers must hold
+  /// independent interface references.</remarks>
+  IJSSharedContext = interface(IUnknown)
+    ['{FE48C353-4C28-4909-BE92-44596B8D8EC0}']
+    /// <summary>Serializes a complete operation. Nested calls on the same thread are allowed.</summary>
+    procedure Execute(const Work: TProc<IJSContext>);
+  end;
+
+  /// <summary>Creates independent managed interfaces; QueryInterface returns only supported views.</summary>
+  IJSFactory = interface(IUnknown)
+    ['{CA25340B-6E67-4CD5-8423-FFE96E180F62}']
+    /// <summary>Creates a runtime for the calling thread.</summary>
+    function NewRuntime: IJSRuntime;
+    /// <summary>Creates a context with a private runtime.</summary>
+    function NewContext: IJSContext;
+    /// <summary>Creates a persistent context accessible through Execute.</summary>
+    function NewSharedContext: IJSSharedContext;
+    /// <summary>Attaches a debugger that keeps its context alive.</summary>
+    function NewDebugger(const Context: IJSContext): IJSDebugger;
+    /// <summary>Returns the RTTI bridge service.</summary>
+    function Rtti: IJSRtti;
+    /// <summary>Returns the process-wide port service.</summary>
+    function Platform: IJSPlatform;
+  end;
+
+  /// <summary>Process-wide native port configuration.</summary>
+  IJSPlatform = interface(IUnknown)
+    ['{66BE5A8D-776B-4C92-9617-0168DAD9773C}']
+    /// <summary>Initializes the native port. Runtime creation also initializes it.</summary>
+    function Initialize: Boolean;
+    /// <summary>Shuts down the process-wide port. Raises EInvalidOp while a runtime is alive.</summary>
+    procedure Finalize;
+    /// <summary>Returns the native port version string, including the engine build description.</summary>
+    function Version: string;
+    /// <summary>Returns the most recent port initialization error.</summary>
+    function LastError: string;
+    /// <summary>Reports whether the port is initialized.</summary>
+    function IsInitialized: Boolean;
+    /// <summary>Replaces the process-wide log callback.</summary>
+    procedure SetLogHandler(const Handler: TQJSLogEvent);
+    /// <summary>Replaces the process-wide fatal callback.</summary>
+    procedure SetFatalHandler(const Handler: TQJSFatalEvent);
+  end;
+
+const
+  /// <summary>The JavaScript undefined value.</summary>
+  jvUndefined = QuickJS.Types.jvUndefined;
+  /// <summary>The JavaScript null value.</summary>
+  jvNull = QuickJS.Types.jvNull;
+  /// <summary>A JavaScript Boolean.</summary>
+  jvBoolean = QuickJS.Types.jvBoolean;
+  /// <summary>A JavaScript Number, including integer-tagged numbers.</summary>
+  jvNumber = QuickJS.Types.jvNumber;
+  /// <summary>A JavaScript string.</summary>
+  jvString = QuickJS.Types.jvString;
+  /// <summary>A JavaScript Symbol.</summary>
+  jvSymbol = QuickJS.Types.jvSymbol;
+  /// <summary>A JavaScript object, including arrays and callable objects.</summary>
+  jvObject = QuickJS.Types.jvObject;
+  /// <summary>An arbitrary-precision JavaScript integer.</summary>
+  jvBigInt = QuickJS.Types.jvBigInt;
+  /// <summary>A floating-point value from the QuickJS BigFloat extension.</summary>
+  jvBigFloat = QuickJS.Types.jvBigFloat;
+  /// <summary>A decimal value from the QuickJS BigDecimal extension.</summary>
+  jvBigDecimal = QuickJS.Types.jvBigDecimal;
+  /// <summary>The native exception sentinel for a pending engine error.</summary>
+  jvException = QuickJS.Types.jvException;
+  /// <summary>An internal tag without a public value kind, such as compiled function bytecode.</summary>
+  jvInternal = QuickJS.Types.jvInternal;
+  /// <summary>Diagnostic output at debug level.</summary>
+  llDebug = QuickJS.Types.llDebug;
+  /// <summary>Informational output, including console.log.</summary>
+  llInfo = QuickJS.Types.llInfo;
+  /// <summary>A warning from the port or console.warn.</summary>
+  llWarn = QuickJS.Types.llWarn;
+  /// <summary>An error from the port or console.error.</summary>
+  llError = QuickJS.Types.llError;
+
+/// <summary>Acquires a factory. No explicit initialization or shutdown is required.</summary>
+function QuickJSFactory: IJSFactory;
+
+implementation
+
+uses
+  System.SyncObjs, System.Generics.Collections, Winapi.Windows, QuickJS.Internal.Api,
+  QuickJS.Internal.Context, QuickJS.Internal.Platform,
+  QuickJS.Internal.Debugger, QuickJS.Internal.Rtti;
+
+type
+  // Acquires a temporary strong reference under a native registry's lifetime lock.
+  TWeakTarget = class abstract(TInterfacedObject)
+  protected
+    function PinUnknown: IInterface;
+  end;
+
+  TManagedRuntime = class;
+  TManagedContext = class;
+
+  TAccessMode = (amCall, amExecute, amCleanup);
+  // A local guard serializes native calls and restores an idle runtime on exit.
+  TEngineGuard = record
+  private
+    FRuntime: TManagedRuntime;
+    FKeep: IInterface;
+  public
+    class operator Initialize(out Guard: TEngineGuard);
+    class operator Finalize(var Guard: TEngineGuard);
+    procedure Enter(Runtime: TManagedRuntime; Mode: TAccessMode = amCall;
+      const Keep: IInterface = nil);
+  end;
+
+  TManagedValue = class(TInterfacedObject, IJSValue)
+  private
+    FCtx: TManagedContext;
+    FKeepContext: IJSContext;
+    FRaw: TJSValue;
+    constructor Create(Context: TManagedContext; const Raw: TJSValue);
+    destructor Destroy; override;
+  public
+    function Kind: TJSValueKind;
+    function IsUndefined: Boolean;
+    function IsNull: Boolean;
+    function IsBoolean: Boolean;
+    function IsNumber: Boolean;
+    function IsString: Boolean;
+    function IsObject: Boolean;
+    function IsException: Boolean;
+    function AsString: string;
+    function AsInteger: Integer;
+    function AsInt64: Int64;
+    function AsDouble: Double;
+    function AsBoolean: Boolean;
+    function Clone: IJSValue;
+  end;
+
+  TManagedRuntime = class(TInterfacedObject, IJSRuntime)
+  private
+    FNative: TJSRuntime;
+    FNativeOwner: IJSNativeRuntime;
+    FContexts: TList<TManagedContext>;
+    FOwner, FActive: TThreadID;
+    FDepth: Integer;
+    FShared: Boolean;
+    constructor Create(Shared: Boolean);
+    destructor Destroy; override;
+  public
+    function NewContext: IJSContext;
+    procedure SetMemoryLimit(Bytes: NativeUInt);
+    procedure SetMaxStackSize(Bytes: NativeUInt);
+    procedure SetInterruptHandler(const Handler: TJSInterruptEvent);
+    procedure RunGC;
+    function RunJobs: Integer;
+    function GetRunningJobs: Boolean;
+    function GetInterruptHandler: TJSInterruptEvent;
+    function GetContextCount: Integer;
+    function GetContext(Index: Integer): IJSContext;
+  end;
+
+  TManagedContext = class(TWeakTarget, IJSContext)
+  private
+    FNative: TJSContext;
+    FNativeOwner: IJSNativeContext;
+    FRuntime: TManagedRuntime;
+    FKeepRuntime: IJSRuntime;
+    constructor Create(Runtime: TManagedRuntime);
+    destructor Destroy; override;
+    function Pin: IJSContext;
+    function Own(const Raw: TJSValue): IJSValue;
+    function Unwrap(const Value: IJSValue): TJSValue;
+    function Adapt(const Callback: TJSCallback): QuickJS.Internal.Context.TJSCallback;
+  public
+    function Eval(const Source: string; const FileName: string = 'script.js'; Flags: Integer = 0): IJSValue;
+    function EvalModule(const Source: string; const FileName: string = 'module.mjs'): IJSValue;
+    function Compile(const Source, FileName: string; Flags: Integer = 0): IJSValue;
+    function EvalCompiled(const Code: IJSValue): IJSValue;
+    function GetGlobal: IJSValue;
+    function GetGlobalProperty(const Name: string): IJSValue;
+    procedure SetGlobalProperty(const Name: string; const Value: IJSValue);
+    procedure SetGlobalString(const Name, Value: string);
+    function NewObject: IJSValue;
+    function NewArray: IJSValue;
+    function Undefined: IJSValue;
+    function Null: IJSValue;
+    function NewString(Value: string): IJSValue;
+    function NewInteger(Value: Int64): IJSValue;
+    function NewBoolean(Value: Boolean): IJSValue;
+    function NewDouble(Value: Double): IJSValue;
+    function Call(const Fn: IJSValue; const Args: array of IJSValue; const ThisValue: IJSValue = nil): IJSValue;
+    function CreateFunction(const Callback: TJSCallback; ArgCount: Integer = 0; const Owner: IInterface = nil): IJSValue;
+    procedure RegisterFunction(const Name: string; const Callback: TJSCallback; ArgCount: Integer = 0; const Owner: IInterface = nil); overload;
+    procedure RegisterFunction(const Parent: IJSValue; const Name: string; const Callback: TJSCallback; ArgCount: Integer = 0; const Owner: IInterface = nil); overload;
+    function LiveFunctionCount: Integer;
+    procedure InstallConsole;
+    procedure OverrideConsole(const Handler: TJSConsoleEvent);
+    procedure SetModuleLoader(const Loader: TJSModuleLoader);
+    procedure AddFinalizer(const Handler: TQJSContextFinalizer);
+    function GetLastError: string;
+    function GetRunning: Boolean;
+    function GetRunId: Integer;
+    function GetActiveRunId: Integer;
+    function GetRuntime: IJSRuntime;
+    function Serialize(const Value: IJSValue): TBytes;
+    function Deserialize(const Data: TBytes): IJSValue;
+  end;
+
+  TManagedDebugger = class(TWeakTarget, IJSDebugger)
+  private
+    FCtx: TManagedContext;
+    FKeepContext: IJSContext;
+    FNative: TQJSDebugger;
+    FNativeOwner: IJSNativeDebugger;
+    FOnLine: TJSLineEvent;
+    constructor Create(Context: TManagedContext);
+    destructor Destroy; override;
+  public
+    procedure Enable;
+    procedure Disable;
+    procedure ClearBreakpoints;
+    procedure Resume;
+    procedure Abort;
+    procedure AddBreakpoint(const FileName: string; Line: Integer);
+    function BreakpointHit: Boolean;
+    procedure Pause(Timeout: Cardinal = $FFFFFFFF);
+    function StackDepth: Integer;
+    function StackTrace: IJSValue;
+    function Locals(StackIndex: Integer = 0): IJSValue;
+    function Closures(StackIndex: Integer = 0): IJSValue;
+    function GetContext: IJSContext;
+    function GetEnabled: Boolean;
+    function GetLastFile: string;
+    function GetLastLine: Integer;
+    function GetLastPC: Pointer;
+    function GetHitCount: Integer;
+    function GetPaused: Boolean;
+    function GetPauseOnBreakpoint: Boolean;
+    function GetPauseTimeout: Cardinal;
+    function GetPausedByTimeout: Boolean;
+    function GetOnLine: TJSLineEvent;
+    procedure SetOnLine(const Value: TJSLineEvent);
+    procedure SetPauseOnBreakpoint(const Value: Boolean);
+    procedure SetPauseTimeout(const Value: Cardinal);
+  end;
+
+  TManagedRtti = class(TInterfacedObject, IJSRtti)
+  public
+    procedure Expose(const Context: IJSContext; Instance: TObject; const Name: string); overload;
+    procedure Expose(const Context: IJSContext; const Instance: IUnknown; const Name: string); overload;
+    function Build(const Context: IJSContext; Instance: TObject): IJSValue; overload;
+    function Build(const Context: IJSContext; const Instance: IUnknown): IJSValue; overload;
+    procedure Release(const Context: IJSContext; Instance: TObject); overload;
+    procedure Release(const Context: IJSContext; const Instance: IUnknown); overload;
+    procedure ReleaseAll(const Context: IJSContext);
+  end;
+
+  TManagedSharedContext = class(TInterfacedObject, IJSSharedContext)
+  private
+    FRuntime: TManagedRuntime;
+    FContext: IJSContext;
+    constructor Create;
+  public
+    procedure Execute(const Work: TProc<IJSContext>);
+  end;
+
+  TManagedFactory = class(TInterfacedObject, IJSFactory)
+  public
+    function NewRuntime: IJSRuntime;
+    function NewContext: IJSContext;
+    function NewSharedContext: IJSSharedContext;
+    function NewDebugger(const Context: IJSContext): IJSDebugger;
+    function Rtti: IJSRtti;
+    function Platform: IJSPlatform;
+  end;
+
+  TManagedPlatform = class(TInterfacedObject, IJSPlatform)
+  public
+    function Initialize: Boolean;
+    procedure Finalize;
+    function Version: string;
+    function LastError: string;
+    function IsInitialized: Boolean;
+    procedure SetLogHandler(const Handler: TQJSLogEvent);
+    procedure SetFatalHandler(const Handler: TQJSFatalEvent);
+  end;
+
+class operator TEngineGuard.Initialize(out Guard: TEngineGuard);
+begin
+  Guard.FRuntime := nil;
+end;
+
+procedure TEngineGuard.Enter(Runtime: TManagedRuntime; Mode: TAccessMode; const Keep: IInterface);
+var
+  thread: TThreadID;
+begin
+  thread := GetCurrentThreadId;
+  if Mode = amCall then
+    if (Runtime.FShared and (TInterlocked.CompareExchange(Runtime.FActive, 0, 0) <> thread)) or
+       (not Runtime.FShared and (Runtime.FOwner <> thread)) then
+      raise EQuickJS.Create('QuickJS call outside its owning thread or shared Execute');
+  TMonitor.Enter(Runtime);
+  if Runtime.FDepth = 0 then
+  begin
+    Runtime.FNative.BindThread(thread);
+    TInterlocked.Exchange(Runtime.FActive, thread);
+  end;
+  FKeep := Keep;
+  Inc(Runtime.FDepth);
+  FRuntime := Runtime;
+end;
+
+class operator TEngineGuard.Finalize(var Guard: TEngineGuard);
+var
+  rt: TManagedRuntime;
+begin
+  rt := Guard.FRuntime;
+  if rt = nil then Exit;
+  Dec(rt.FDepth);
+  if rt.FDepth = 0 then
+  begin
+    TInterlocked.Exchange(rt.FActive, 0);
+    rt.FNative.BindThread(0);
+  end;
+  TMonitor.Exit(rt);
+end;
+
+constructor TManagedRuntime.Create(Shared: Boolean);
+begin
+  inherited Create;
+  FOwner := GetCurrentThreadId;
+  FShared := Shared;
+  FContexts := TList<TManagedContext>.Create;
+  FNative := TJSRuntime.Create;
+  FNativeOwner := FNative;
+end;
+
+destructor TManagedRuntime.Destroy;
+begin
+  if FNative <> nil then FNative.BindThread(GetCurrentThreadId);
+  FNativeOwner := nil;
+  FContexts.Free;
+  inherited;
+end;
+
+constructor TManagedContext.Create(Runtime: TManagedRuntime);
+begin
+  inherited Create;
+  FKeepRuntime := Runtime;
+  FRuntime := Runtime;
+  FNative := Runtime.FNative.NewContext;
+  FNativeOwner := FNative;
+  FNative.AcquireLifetime := PinUnknown;
+  Runtime.FContexts.Add(Self);
+end;
+
+destructor TManagedContext.Destroy;
+var
+  guard: TEngineGuard;
+begin
+  if FRuntime <> nil then
+  begin
+    guard.Enter(FRuntime, amCleanup);
+    FRuntime.FContexts.Remove(Self);
+    FNativeOwner := nil;
+  end;
+  inherited;
+end;
+
+// Called only while the runtime monitor protects the non-owning registry.
+// Skip an object whose final release already started on another thread.
+function TWeakTarget.PinUnknown: IInterface;
+var
+  count: Integer;
+begin
+  repeat
+    count := TInterlocked.CompareExchange(FRefCount, 0, 0);
+    if count <= 0 then Exit(nil);
+  until TInterlocked.CompareExchange(FRefCount, count + 1, count) = count;
+  Result := Self;
+  _Release;
+end;
+
+function TManagedContext.Pin: IJSContext;
+var
+  keep: IInterface;
+begin
+  keep := PinUnknown;
+  if keep = nil then Exit(nil);
+  Result := Self;
+end;
+
+function TManagedRuntime.GetContext(Index: Integer): IJSContext;
+var
+  guard: TEngineGuard;
+  ctx: TManagedContext;
+begin
+  guard.Enter(Self, amCall, Self);
+  for ctx in FContexts do
+  begin
+    if ctx.RefCount <= 0 then Continue;
+    if Index = 0 then
+    begin
+      Result := ctx.Pin;
+      if Result <> nil then Exit;
+    end
+    else
+      Dec(Index);
+  end;
+  raise EArgumentOutOfRangeException.Create('Context index out of range');
+end;
+
+function TManagedRuntime.GetContextCount: Integer;
+var
+  guard: TEngineGuard;
+  ctx: TManagedContext;
+begin
+  guard.Enter(Self, amCall, Self);
+  Result := 0;
+  for ctx in FContexts do
+    if ctx.RefCount > 0 then Inc(Result);
+end;
+
+constructor TManagedValue.Create(Context: TManagedContext; const Raw: TJSValue);
+begin
+  inherited Create;
+  FKeepContext := Context;
+  FCtx := Context;
+  FRaw := Raw;
+end;
+
+destructor TManagedValue.Destroy;
+var
+  guard: TEngineGuard;
+begin
+  if FCtx <> nil then
+  begin
+    guard.Enter(FCtx.FRuntime, amCleanup);
+    FRaw.Release(FCtx.FNative);
+  end;
+  inherited;
+end;
+
+function TManagedContext.Own(const Raw: TJSValue): IJSValue;
+var
+  value: TJSValue;
+begin
+  try
+    Result := TManagedValue.Create(Self, Raw);
+  except
+    value := Raw;
+    value.Release(FNative);
+    raise;
+  end;
+end;
+
+function TManagedContext.Unwrap(const Value: IJSValue): TJSValue;
+var
+  item: TManagedValue;
+begin
+  if Value = nil then raise EArgumentNilException.Create('Value');
+  item := Value as TManagedValue;
+  if item.FCtx.FRuntime <> FRuntime then
+    raise EQuickJS.Create('Value belongs to a different QuickJS runtime');
+  Result := item.FRaw;
+end;
+
+function TManagedContext.Call(const Fn: IJSValue; const Args: array of IJSValue;
+  const ThisValue: IJSValue): IJSValue;
+var
+  guard: TEngineGuard;
+  raw: TArray<TJSValue>;
+  receiver: TJSValue;
+  i: Integer;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  SetLength(raw, Length(Args));
+  for i := 0 to High(Args) do raw[i] := Unwrap(Args[i]);
+  if ThisValue = nil then receiver := TJSValue.Undefined
+  else receiver := Unwrap(ThisValue);
+  Result := Own(FNative.Call(Unwrap(Fn), raw, receiver));
+end;
+
+function TManagedContext.Adapt(const Callback: TJSCallback): QuickJS.Internal.Context.TJSCallback;
+begin
+  if not Assigned(Callback) then raise EArgumentNilException.Create('Callback');
+  // Self is borrowed. The internal context invalidates every slot before teardown.
+  Result := function(const This: TJSValue; const Args: array of TJSValue): TJSValue
+    var
+      argsOwned: TArray<IJSValue>;
+      returned: IJSValue;
+      i: Integer;
+    begin
+      SetLength(argsOwned, Length(Args));
+      for i := 0 to High(Args) do argsOwned[i] := Own(Args[i].Clone(FNative));
+      returned := Callback(Self, Own(This.Clone(FNative)), argsOwned);
+      if returned = nil then Exit(TJSValue.Undefined);
+      Result := Unwrap(returned).Clone(FNative);
+    end;
+end;
+
+function TManagedContext.Serialize(const Value: IJSValue): TBytes;
+var
+  guard: TEngineGuard;
+  buf: PByte;
+  size: NativeUInt;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  buf := JS_WriteObject(FNative.Handle, @size, Unwrap(Value).Raw, 0);
+  if buf = nil then FNative.CheckPending('Serialize');
+  try
+    if size > NativeUInt(High(NativeInt)) then raise ERangeError.Create('Serialized value too large');
+    SetLength(Result, size);
+    if size > 0 then Move(buf^, Result[0], size);
+  finally
+    js_free(FNative.Handle, buf);
+  end;
+end;
+
+function TManagedContext.Deserialize(const Data: TBytes): IJSValue;
+var
+  guard: TEngineGuard;
+  raw: TJSValue;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  if Length(Data) = 0 then raise EQuickJS.Create('Empty serialized value');
+  raw := TJSValue.Wrap(JS_ReadObject(FNative.Handle, @Data[0], Length(Data), 0));
+  if raw.IsException then FNative.CheckPending('Deserialize');
+  Result := Own(raw);
+end;
+
+constructor TManagedSharedContext.Create;
+var
+  rt: IJSRuntime;
+  guard: TEngineGuard;
+begin
+  inherited Create;
+  FRuntime := TManagedRuntime.Create(True);
+  rt := FRuntime;
+  guard.Enter(FRuntime, amExecute);
+  FContext := rt.NewContext;
+end;
+
+procedure TManagedSharedContext.Execute(const Work: TProc<IJSContext>);
+var
+  guard: TEngineGuard;
+begin
+  if not Assigned(Work) then raise EArgumentNilException.Create('Work');
+  guard.Enter(FRuntime, amExecute, Self);
+  Work(FContext);
+end;
+
+function RequireContext(const Context: IJSContext): TManagedContext;
+begin
+  if Context = nil then raise EArgumentNilException.Create('Context');
+  Result := Context as TManagedContext;
+end;
+
+constructor TManagedDebugger.Create(Context: TManagedContext);
+var
+  guard: TEngineGuard;
+begin
+  inherited Create;
+  FKeepContext := Context;
+  FCtx := Context;
+  guard.Enter(Context.FRuntime);
+  FNative := TQJSDebugger.Create(Context.FNative);
+  FNativeOwner := FNative;
+  FNative.AcquireLifetime := PinUnknown;
+  FNative.OnLine := procedure(Sender: TObject; const FileName: string; Line: Integer; PC: Pointer)
+    var handler: TJSLineEvent;
+    begin
+      handler := FOnLine;
+      if Assigned(handler) then handler(Self, FileName, Line, PC);
+    end;
+end;
+
+destructor TManagedDebugger.Destroy;
+var
+  guard: TEngineGuard;
+begin
+  if FNative <> nil then
+  begin
+    guard.Enter(FCtx.FRuntime, amCleanup);
+    FNativeOwner := nil;
+  end;
+  inherited;
+end;
+
+function TManagedFactory.NewDebugger(const Context: IJSContext): IJSDebugger;
+begin
+  Result := TManagedDebugger.Create(RequireContext(Context));
+end;
+
+function QuickJSFactory: IJSFactory;
+begin
+  Result := TManagedFactory.Create;
+end;
+
+procedure TManagedRtti.Expose(const Context: IJSContext; Instance: TObject; const Name: string);
+var
+  ctx: TManagedContext;
+  guard: TEngineGuard;
+begin
+  ctx := RequireContext(Context);
+  guard.Enter(ctx.FRuntime, amCall, Context);
+  TQJSRtti.Expose(ctx.FNative, Instance, Name);
+end;
+
+procedure TManagedRtti.Expose(const Context: IJSContext; const Instance: IUnknown; const Name: string);
+var
+  ctx: TManagedContext;
+  guard: TEngineGuard;
+begin
+  ctx := RequireContext(Context);
+  guard.Enter(ctx.FRuntime, amCall, Context);
+  TQJSRtti.Expose(ctx.FNative, Instance as TObject, Name, Instance);
+end;
+
+function TManagedRtti.Build(const Context: IJSContext; Instance: TObject): IJSValue;
+var
+  ctx: TManagedContext;
+  guard: TEngineGuard;
+begin
+  ctx := RequireContext(Context);
+  guard.Enter(ctx.FRuntime, amCall, Context);
+  Result := ctx.Own(TQJSRtti.Build(ctx.FNative, Instance));
+end;
+
+function TManagedRtti.Build(const Context: IJSContext; const Instance: IUnknown): IJSValue;
+var
+  ctx: TManagedContext;
+  guard: TEngineGuard;
+begin
+  ctx := RequireContext(Context);
+  guard.Enter(ctx.FRuntime, amCall, Context);
+  Result := ctx.Own(TQJSRtti.Build(ctx.FNative, Instance as TObject, Instance));
+end;
+
+procedure TManagedRtti.Release(const Context: IJSContext; Instance: TObject);
+var
+  ctx: TManagedContext;
+  guard: TEngineGuard;
+begin
+  ctx := RequireContext(Context);
+  guard.Enter(ctx.FRuntime, amCall, Context);
+  TQJSRtti.Release(ctx.FNative, Instance);
+end;
+
+procedure TManagedRtti.Release(const Context: IJSContext; const Instance: IUnknown);
+var
+  ctx: TManagedContext;
+  guard: TEngineGuard;
+begin
+  ctx := RequireContext(Context);
+  guard.Enter(ctx.FRuntime, amCall, Context);
+  TQJSRtti.Release(ctx.FNative, Instance as TObject);
+end;
+
+procedure TManagedRtti.ReleaseAll(const Context: IJSContext);
+var
+  ctx: TManagedContext;
+  guard: TEngineGuard;
+begin
+  ctx := RequireContext(Context);
+  guard.Enter(ctx.FRuntime, amCall, Context);
+  TQJSRtti.ReleaseAll(ctx.FNative);
+end;
+
+function TManagedValue.Kind: TJSValueKind;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.Kind;
+end;
+
+function TManagedValue.IsUndefined: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.IsUndefined;
+end;
+
+function TManagedValue.IsNull: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.IsNull;
+end;
+
+function TManagedValue.IsBoolean: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.IsBoolean;
+end;
+
+function TManagedValue.IsNumber: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.IsNumber;
+end;
+
+function TManagedValue.IsString: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.IsString;
+end;
+
+function TManagedValue.IsObject: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.IsObject;
+end;
+
+function TManagedValue.IsException: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.IsException;
+end;
+
+function TManagedValue.AsString: string;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.AsString(FCtx.FNative);
+end;
+
+function TManagedValue.AsInteger: Integer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.AsInteger(FCtx.FNative);
+end;
+
+function TManagedValue.AsInt64: Int64;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.AsInt64(FCtx.FNative);
+end;
+
+function TManagedValue.AsDouble: Double;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.AsDouble(FCtx.FNative);
+end;
+
+function TManagedValue.AsBoolean: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FRaw.AsBoolean(FCtx.FNative);
+end;
+
+function TManagedValue.Clone: IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FCtx.Own(FRaw.Clone(FCtx.FNative));
+end;
+
+function TManagedRuntime.NewContext: IJSContext;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  Result := TManagedContext.Create(Self);
+end;
+
+procedure TManagedRuntime.SetMemoryLimit(Bytes: NativeUInt);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  FNative.SetMemoryLimit(Bytes);
+end;
+
+procedure TManagedRuntime.SetMaxStackSize(Bytes: NativeUInt);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  FNative.SetMaxStackSize(Bytes);
+end;
+
+procedure TManagedRuntime.SetInterruptHandler(const Handler: TJSInterruptEvent);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  FNative.SetInterruptHandler(Handler);
+end;
+
+procedure TManagedRuntime.RunGC;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  FNative.RunGC;
+end;
+
+function TManagedRuntime.RunJobs: Integer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  Result := FNative.RunJobs;
+end;
+
+function TManagedRuntime.GetRunningJobs: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  Result := FNative.RunningJobs;
+end;
+
+function TManagedRuntime.GetInterruptHandler: TJSInterruptEvent;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  Result := FNative.InterruptHandler;
+end;
+
+function TManagedContext.Eval(const Source: string; const FileName: string; Flags: Integer): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.Eval(Source, FileName, Flags));
+end;
+
+function TManagedContext.EvalModule(const Source: string; const FileName: string): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.EvalModule(Source, FileName));
+end;
+
+function TManagedContext.Compile(const Source, FileName: string; Flags: Integer): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.Compile(Source, FileName, Flags));
+end;
+
+function TManagedContext.EvalCompiled(const Code: IJSValue): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.EvalCompiled(Unwrap(Code)));
+end;
+
+function TManagedContext.GetGlobal: IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.GetGlobal);
+end;
+
+function TManagedContext.GetGlobalProperty(const Name: string): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.GetGlobalProperty(Name));
+end;
+
+procedure TManagedContext.SetGlobalProperty(const Name: string; const Value: IJSValue);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.SetGlobalProperty(Name, Unwrap(Value));
+end;
+
+procedure TManagedContext.SetGlobalString(const Name, Value: string);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.SetGlobalString(Name, Value);
+end;
+
+function TManagedContext.NewObject: IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.NewObject);
+end;
+
+function TManagedContext.NewArray: IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.NewArray);
+end;
+
+function TManagedContext.Undefined: IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(TJSValue.Undefined);
+end;
+
+function TManagedContext.Null: IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(TJSValue.Null);
+end;
+
+function TManagedContext.NewString(Value: string): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.NewString(Value));
+end;
+
+function TManagedContext.NewInteger(Value: Int64): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(TJSValue.FromInteger(Value));
+end;
+
+function TManagedContext.NewBoolean(Value: Boolean): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(TJSValue.FromBoolean(Value));
+end;
+
+function TManagedContext.NewDouble(Value: Double): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(TJSValue.FromDouble(Value));
+end;
+
+function TManagedContext.CreateFunction(const Callback: TJSCallback; ArgCount: Integer; const Owner: IInterface): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := Own(FNative.CreateFunction(Adapt(Callback), ArgCount, Owner));
+end;
+
+procedure TManagedContext.RegisterFunction(const Name: string; const Callback: TJSCallback; ArgCount: Integer; const Owner: IInterface);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.RegisterFunction(Name, Adapt(Callback), ArgCount, Owner);
+end;
+
+procedure TManagedContext.RegisterFunction(const Parent: IJSValue; const Name: string; const Callback: TJSCallback; ArgCount: Integer; const Owner: IInterface);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.RegisterFunction(Unwrap(Parent), Name, Adapt(Callback), ArgCount, Owner);
+end;
+
+function TManagedContext.LiveFunctionCount: Integer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := FNative.LiveFunctionCount;
+end;
+
+procedure TManagedContext.InstallConsole;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.InstallConsole;
+end;
+
+procedure TManagedContext.OverrideConsole(const Handler: TJSConsoleEvent);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.OverrideConsole(Handler);
+end;
+
+procedure TManagedContext.SetModuleLoader(const Loader: TJSModuleLoader);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.SetModuleLoader(Loader);
+end;
+
+procedure TManagedContext.AddFinalizer(const Handler: TQJSContextFinalizer);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.AddFinalizer(Handler);
+end;
+
+function TManagedContext.GetLastError: string;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := FNative.LastError;
+end;
+
+function TManagedContext.GetRunning: Boolean;
+begin
+  Result := FNative.Running;
+end;
+
+function TManagedContext.GetRunId: Integer;
+begin
+  Result := FNative.RunId;
+end;
+
+function TManagedContext.GetActiveRunId: Integer;
+begin
+  Result := FNative.ActiveRunId;
+end;
+
+function TManagedContext.GetRuntime: IJSRuntime;
+begin
+  Result := FRuntime;
+end;
+
+procedure TManagedDebugger.Enable;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FNative.Enable;
+end;
+
+procedure TManagedDebugger.Disable;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FNative.Disable;
+end;
+
+procedure TManagedDebugger.ClearBreakpoints;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FNative.ClearBreakpoints;
+end;
+
+procedure TManagedDebugger.Resume;
+begin
+  FNative.Resume;
+end;
+
+procedure TManagedDebugger.Abort;
+begin
+  FNative.Abort;
+end;
+
+procedure TManagedDebugger.AddBreakpoint(const FileName: string; Line: Integer);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FNative.AddBreakpoint(FileName, Line);
+end;
+
+function TManagedDebugger.BreakpointHit: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.BreakpointHit;
+end;
+
+procedure TManagedDebugger.Pause(Timeout: Cardinal);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FNative.Pause(Timeout);
+end;
+
+function TManagedDebugger.StackDepth: Integer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.StackDepth;
+end;
+
+function TManagedDebugger.StackTrace: IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FCtx.Own(FNative.StackTrace);
+end;
+
+function TManagedDebugger.Locals(StackIndex: Integer): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FCtx.Own(FNative.Locals(StackIndex));
+end;
+
+function TManagedDebugger.Closures(StackIndex: Integer): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FCtx.Own(FNative.Closures(StackIndex));
+end;
+
+function TManagedDebugger.GetContext: IJSContext;
+begin
+  Result := FCtx;
+end;
+
+function TManagedDebugger.GetEnabled: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.Enabled;
+end;
+
+function TManagedDebugger.GetLastFile: string;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.LastFile;
+end;
+
+function TManagedDebugger.GetLastLine: Integer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.LastLine;
+end;
+
+function TManagedDebugger.GetLastPC: Pointer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.LastPC;
+end;
+
+function TManagedDebugger.GetHitCount: Integer;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.HitCount;
+end;
+
+function TManagedDebugger.GetPaused: Boolean;
+begin
+  Result := FNative.Paused;
+end;
+
+function TManagedDebugger.GetPauseOnBreakpoint: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.PauseOnBreakpoint;
+end;
+
+function TManagedDebugger.GetPauseTimeout: Cardinal;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.PauseTimeout;
+end;
+
+function TManagedDebugger.GetPausedByTimeout: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FNative.PausedByTimeout;
+end;
+
+function TManagedDebugger.GetOnLine: TJSLineEvent;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FOnLine;
+end;
+
+procedure TManagedDebugger.SetOnLine(const Value: TJSLineEvent);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FOnLine := Value;
+end;
+
+procedure TManagedDebugger.SetPauseOnBreakpoint(const Value: Boolean);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FNative.PauseOnBreakpoint := Value;
+end;
+
+procedure TManagedDebugger.SetPauseTimeout(const Value: Cardinal);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FNative.PauseTimeout := Value;
+end;
+
+function TManagedFactory.NewRuntime: IJSRuntime;
+begin
+  Result := TManagedRuntime.Create(False);
+end;
+
+function TManagedFactory.NewContext: IJSContext;
+begin
+  Result := NewRuntime.NewContext;
+end;
+
+function TManagedFactory.NewSharedContext: IJSSharedContext;
+begin
+  Result := TManagedSharedContext.Create;
+end;
+
+function TManagedFactory.Rtti: IJSRtti;
+begin
+  Result := TManagedRtti.Create;
+end;
+
+function TManagedFactory.Platform: IJSPlatform;
+begin
+  Result := TManagedPlatform.Create;
+end;
+
+function TManagedPlatform.Initialize: Boolean;
+begin
+  Result := PortInitialize;
+end;
+
+procedure TManagedPlatform.Finalize;
+begin
+  PortFinalize;
+end;
+
+function TManagedPlatform.Version: string;
+begin
+  Result := PortVersion;
+end;
+
+function TManagedPlatform.LastError: string;
+begin
+  Result := PortLastError;
+end;
+
+function TManagedPlatform.IsInitialized: Boolean;
+begin
+  Result := PortIsInitialized;
+end;
+
+procedure TManagedPlatform.SetLogHandler(const Handler: TQJSLogEvent);
+begin
+  SetPortLog(Handler);
+end;
+
+procedure TManagedPlatform.SetFatalHandler(const Handler: TQJSFatalEvent);
+begin
+  SetPortFatal(Handler);
+end;
+
+end.

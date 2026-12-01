@@ -1,0 +1,65 @@
+# build scratch and generated sources (scripts/build.py --clean removes them)
+build/
+
+# Delphi compiler output
+*.exe
+*.dll
+*.dcu
+*.dcp
+*.bpl
+*.map
+*.tds
+*.ild
+*.ilc
+*.ilf
+*.ils
+*.drc
+*.local
+
+# test executables land in build/test, but keep a stray one out of VCS
+tests/**/*.exe
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.cache/
+
+# editor / OS noise
+*.bak
+*.tmp
+Thumbs.db
+desktop.ini
+
+# Engine objects and Delphi build products
+/lib/
+/Win32/
+/Win64/
+*.o
+*.obj
+*.rsm
+*.identcache
+*.dsk
+*.stat
+*.tvsconfig
+*.dproj.local
+*.groupproj.local
+__history/
+__recovery/
+.mcp-build/
+
+# Files written by the examples and local diagnostics
+/examples/persistence/state.qjs
+/codex-diagnostics*.zip
+/vendor/.*/
+
+# User-specific tools and settings
+/.codex/
+/.agents/
+/.mlai/
+/AGENTS.md
+/CLAUDE.md
+.vscode/
+.idea/
+.env
+.env.*

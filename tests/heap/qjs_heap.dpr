@@ -1,0 +1,188 @@
+program qjs_heap;
+{$APPTYPE CONSOLE}
+
+uses
+  System.SysUtils, System.Classes, System.SyncObjs, Winapi.Windows,
+  QuickJS in '..\..\src\QuickJS.pas';
+
+type
+  IModel = interface(IUnknown)
+    ['{DC819673-0CE8-4FD2-AC78-0DD25EB1788B}']
+    function Answer: Integer;
+  end;
+
+  TModel = class(TInterfacedObject, IModel)
+  public
+    function Answer: Integer;
+  end;
+
+function TModel.Answer: Integer;
+begin
+  Result := 42;
+end;
+
+function LiveBlocks: Int64;
+var
+  state: TMemoryManagerState;
+  item: TSmallBlockTypeState;
+begin
+  GetMemoryManagerState(state);
+  Result := Int64(state.AllocatedMediumBlockCount) + state.AllocatedLargeBlockCount;
+  for item in state.SmallBlockTypeStates do
+    Inc(Result, item.AllocatedBlockCount);
+end;
+
+procedure Cycle;
+var
+  ctx: IJSContext;
+  dbg: IJSDebugger;
+  model: IModel;
+begin
+  ctx := QuickJSFactory.NewContext;
+  dbg := QuickJSFactory.NewDebugger(ctx);
+  dbg.Enable;
+  model := TModel.Create;
+  QuickJSFactory.Rtti.Expose(ctx, model, 'model');
+  model := nil;
+  if ctx.Eval('globalThis.a = new ArrayBuffer(65536); model.Answer()').AsInteger <> 42 then
+    raise Exception.Create('RTTI call failed');
+end;
+
+procedure AttachAndRelease(const Context: IJSContext);
+var
+  debugger: IJSDebugger;
+begin
+  debugger := QuickJSFactory.NewDebugger(Context);
+  debugger.Enable;
+end;
+
+procedure SharedCycle(const Session: IJSSharedContext);
+begin
+  Session.Execute(procedure(ctx: IJSContext)
+    begin
+      if ctx.Eval('++total').AsInteger < 1 then
+        raise Exception.Create('Invalid shared counter');
+    end);
+end;
+
+procedure Run;
+const
+  WorkerCount = 4;
+var
+  start, done: TEvent;
+  ready, finished: TCountdownEvent;
+  threads: array[0..WorkerCount-1] of TThread;
+  thread: TThread;
+  i: Integer;
+  before, after: Int64;
+  keepContext: IJSContext;
+  shared: IJSSharedContext;
+  control: Pointer;
+begin
+  FillChar(threads, SizeOf(threads), 0);
+  start := TEvent.Create(nil, True, False, '');
+  done := TEvent.Create(nil, True, False, '');
+  ready := TCountdownEvent.Create(WorkerCount);
+  finished := TCountdownEvent.Create(WorkerCount);
+  try
+    // A debugger repeatedly attached to a long-lived context must release
+    // its registration immediately, even while that context stays alive.
+    keepContext := QuickJSFactory.NewContext;
+    try
+      AttachAndRelease(keepContext);
+      before := LiveBlocks;
+      for i := 1 to 64 do
+        AttachAndRelease(keepContext);
+      after := LiveBlocks;
+      if after > before then
+        raise Exception.CreateFmt('Debugger detach retained %d blocks', [after - before]);
+    finally
+      keepContext := nil;
+    end;
+    shared := QuickJSFactory.NewSharedContext;
+    shared.Execute(procedure(ctx: IJSContext)
+      begin ctx.SetGlobalProperty('total', ctx.NewInteger(0)); end);
+    for i := 0 to High(threads) do
+    begin
+      threads[i] := TThread.CreateAnonymousThread(procedure
+        var n: Integer;
+        begin
+          try
+            try
+              for n := 1 to 16 do
+              begin
+                Cycle;
+                SharedCycle(shared);
+              end;
+            finally
+              ready.Signal;
+            end;
+            if start.WaitFor(30000) <> wrSignaled then
+              raise Exception.Create('Start timed out');
+            for n := 1 to 64 do
+            begin
+              Cycle;
+              SharedCycle(shared);
+            end;
+          finally
+            finished.Signal;
+            done.WaitFor(30000);
+          end;
+        end);
+      threads[i].FreeOnTerminate := False;
+      threads[i].Start;
+    end;
+    if ready.WaitFor(30000) <> wrSignaled then
+      raise Exception.Create('Warm-up timed out');
+    before := LiveBlocks;
+    GetMem(control, 2 * 1024 * 1024);
+    try
+      if LiveBlocks <> before + 1 then
+        raise Exception.Create('Heap counter missed a live control allocation');
+    finally
+      FreeMem(control);
+    end;
+    before := LiveBlocks;
+    start.SetEvent;
+    if finished.WaitFor(60000) <> wrSignaled then
+      raise Exception.Create('Measurement timed out');
+    after := LiveBlocks;
+    done.SetEvent;
+    for thread in threads do
+    begin
+      thread.WaitFor;
+      if thread.FatalException <> nil then
+        raise Exception.Create(Exception(thread.FatalException).Message);
+    end;
+    shared.Execute(procedure(ctx: IJSContext)
+      begin
+        if ctx.GetGlobalProperty('total').AsInteger <> WorkerCount * (16 + 64) then
+          raise Exception.Create('Shared context lost an update');
+      end);
+    Writeln('workers=4 measured_cycles=256 shared_updates=256 live_blocks_before=', before,
+      ' live_blocks_after=', after, ' delta=', after - before);
+    if after > before then
+      raise Exception.Create('Live block count grew');
+    Writeln('HEAP CHECK PASSED');
+  finally
+    start.SetEvent;
+    done.SetEvent;
+    for thread in threads do thread.Free;
+    finished.Free;
+    ready.Free;
+    done.Free;
+    start.Free;
+  end;
+end;
+
+begin
+  try
+    Run;
+  except
+    on E: Exception do
+    begin
+      Writeln(E.Message);
+      ExitCode := 1;
+    end;
+  end;
+end.

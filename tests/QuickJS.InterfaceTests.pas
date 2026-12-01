@@ -1,0 +1,627 @@
+unit QuickJS.InterfaceTests;
+
+interface
+
+uses
+  DUnitX.TestFramework;
+
+type
+  [TestFixture]
+  TQuickJSInterfaceTests = class
+  public
+    [TearDown] procedure CheckRuntimeOwnership;
+    [Test] procedure EveryFactoryProductHasStableIUnknown;
+    [Test] procedure ValuesRetainContextAndRuntime;
+    [Test] procedure ArgumentsCanBeReturnedAndRetained;
+    [Test] procedure ContextsShareValuesOnlyOnTheSameHeap;
+    [Test] procedure SiblingCallPreservesHostExceptionWhenOwnerIsReleased;
+    [Test] procedure SerializationSurvivesTheOriginalRuntime;
+    [Test] procedure ForeignFinalReleaseRunsCleanupOnce;
+    [Test] procedure SharedValueSurvivesItsExecuteScope;
+    [Test] procedure DebuggerCanReleaseLastClientInLineCallback;
+    [Test] procedure ErrorInfoSurvivesExceptionHandler;
+    [Test] procedure SharedSessionCanBeReleasedInsideExecute;
+    [Test] procedure ContextCanBeReleasedInsideItsPromiseJob;
+    [Test] procedure DebuggerInspectsRunningFrameThroughInterfaces;
+    [Test] procedure ForeignDebuggerControlsWakePausedScript;
+    [Test] procedure ManagedValuesAndRuntimeOperations;
+    [Test] procedure EmbeddedNullKeysAreDistinctForGlobalsAndMethods;
+    [Test] procedure UnsupportedEvalModesLeaveContextUsable;
+    [Test] procedure RttiEvictionCreatesFreshIdentityAndOldMethodStillWorks;
+    [Test] procedure RttiInterfaceUpgradeKeepsDetachedMethodOwnerAlive;
+    [Test] procedure PortConsoleAndModuleHooksUsePublicInterfaces;
+  end;
+
+implementation
+
+uses
+  System.SysUtils, System.Classes, System.SyncObjs, Winapi.Windows, QuickJS;
+
+type
+  THostModel = class
+  public
+    function Answer: Integer;
+  end;
+
+  IAnswer = interface(IUnknown)
+    ['{617950B2-9E1D-41F2-867B-27F2D0486D17}']
+    function Answer: Integer;
+  end;
+
+  TAnswer = class(TInterfacedObject, IAnswer)
+  private
+    FReleased: PInteger;
+  public
+    constructor Create(var Released: Integer);
+    destructor Destroy; override;
+    function Answer: Integer;
+  end;
+
+constructor TAnswer.Create(var Released: Integer);
+begin
+  inherited Create;
+  FReleased := @Released;
+end;
+
+destructor TAnswer.Destroy;
+begin
+  Inc(FReleased^);
+  inherited;
+end;
+
+function TAnswer.Answer: Integer;
+begin
+  Result := 42;
+end;
+
+function THostModel.Answer: Integer;
+begin
+  Result := 42;
+end;
+
+procedure CheckIdentity(const Item: IUnknown; const IID: TGUID);
+var
+  view, original, roundTrip, missing: IUnknown;
+const
+  Unsupported: TGUID = '{AA6353E3-A845-41E1-A057-BAB7290B9D5B}';
+begin
+  Assert.AreEqual(Integer(S_OK), Integer(Item.QueryInterface(IID, view)));
+  Assert.AreEqual(Integer(S_OK), Integer(Item.QueryInterface(IUnknown, original)));
+  Assert.AreEqual(Integer(S_OK), Integer(view.QueryInterface(IUnknown, roundTrip)));
+  Assert.IsTrue(Pointer(original) = Pointer(roundTrip));
+  Assert.AreEqual(Integer(E_NOINTERFACE), Integer(view.QueryInterface(Unsupported, missing)));
+  Assert.IsTrue(missing = nil);
+end;
+
+procedure TQuickJSInterfaceTests.CheckRuntimeOwnership;
+begin
+  // The port refuses shutdown while a test still retains any native runtime.
+  QuickJSFactory.Platform.Finalize;
+end;
+
+procedure TQuickJSInterfaceTests.EveryFactoryProductHasStableIUnknown;
+var
+  factory: IJSFactory;
+  rt: IJSRuntime;
+  ctx: IJSContext;
+  dbg: IJSDebugger;
+begin
+  factory := QuickJSFactory;
+  rt := factory.NewRuntime;
+  ctx := rt.NewContext;
+  dbg := factory.NewDebugger(ctx);
+  CheckIdentity(factory, IJSFactory);
+  CheckIdentity(rt, IJSRuntime);
+  CheckIdentity(ctx, IJSContext);
+  CheckIdentity(ctx.Undefined, IJSValue);
+  CheckIdentity(dbg, IJSDebugger);
+  CheckIdentity(factory.Rtti, IJSRtti);
+  CheckIdentity(factory.Platform, IJSPlatform);
+  CheckIdentity(factory.NewSharedContext, IJSSharedContext);
+  Assert.IsTrue(ctx.Runtime = rt);
+  Assert.IsTrue(dbg.Context = ctx);
+  Assert.IsTrue(rt.Contexts[0] = ctx);
+  Assert.IsFalse(Supports(ctx, IJSDebugger));
+end;
+
+procedure TQuickJSInterfaceTests.ValuesRetainContextAndRuntime;
+var
+  ctx: IJSContext;
+  value: IJSValue;
+  finalized: Integer;
+  procedure CreateValue;
+  var rt: IJSRuntime;
+  begin
+    rt := QuickJSFactory.NewRuntime;
+    ctx := rt.NewContext;
+    ctx.AddFinalizer(procedure begin Inc(finalized); end);
+    value := ctx.Eval('"after release"');
+  end;
+begin
+  finalized := 0;
+  CreateValue;
+  ctx := nil;
+  Assert.AreEqual(0, finalized);
+  Assert.AreEqual('after release', value.AsString);
+  value := nil;
+  Assert.AreEqual(1, finalized);
+end;
+
+procedure TQuickJSInterfaceTests.ArgumentsCanBeReturnedAndRetained;
+var
+  ctx: IJSContext;
+  saved, resultValue: IJSValue;
+begin
+  ctx := QuickJSFactory.NewContext;
+  ctx.RegisterFunction('echo', function(const Host: IJSContext; const This: IJSValue;
+    const Args: array of IJSValue): IJSValue
+    begin saved := Args[0]; Result := saved; end, 1);
+  resultValue := ctx.Eval('let obj = {name:"kept"}; echo(obj) === obj');
+  Assert.IsTrue(resultValue.AsBoolean);
+  ctx.SetGlobalProperty('saved', saved);
+  Assert.AreEqual('kept', ctx.Eval('saved.name').AsString);
+  // Release the captured value before releasing the context that owns the function.
+  saved := nil;
+end;
+
+procedure TQuickJSInterfaceTests.ContextsShareValuesOnlyOnTheSameHeap;
+var
+  rt: IJSRuntime;
+  a, b, unrelated: IJSContext;
+  fn, obj: IJSValue;
+begin
+  rt := QuickJSFactory.NewRuntime;
+  a := rt.NewContext;
+  b := rt.NewContext;
+  unrelated := QuickJSFactory.NewContext;
+  fn := a.Eval('(x => x + 1)');
+  Assert.AreEqual(42, b.Call(fn, [b.NewInteger(41)]).AsInteger);
+  obj := a.NewObject;
+  Assert.WillRaise(procedure begin unrelated.SetGlobalProperty('bad', obj); end, EQuickJS);
+  Assert.IsTrue(unrelated.GetGlobalProperty('bad').IsUndefined);
+  Assert.AreEqual(2, rt.ContextCount);
+end;
+
+procedure TQuickJSInterfaceTests.SiblingCallPreservesHostExceptionWhenOwnerIsReleased;
+var
+  runtime: IJSRuntime;
+  original, sibling: IJSContext;
+  procedure Install;
+  var fn: IJSValue;
+  begin
+    original := runtime.NewContext;
+    fn := original.CreateFunction(function(const Host: IJSContext; const This: IJSValue;
+      const Args: array of IJSValue): IJSValue
+      begin
+        original := nil;
+        raise EAbort.Create('host finished');
+      end);
+    sibling.SetGlobalProperty('finish', fn);
+  end;
+begin
+  runtime := QuickJSFactory.NewRuntime;
+  sibling := runtime.NewContext;
+  Install;
+  Assert.AreEqual('host finished', sibling.Eval(
+    'try {finish()} catch (e) {e.message}').AsString);
+  Assert.AreEqual(1, runtime.ContextCount);
+end;
+
+procedure TQuickJSInterfaceTests.SerializationSurvivesTheOriginalRuntime;
+var
+  data: TBytes;
+  ctx: IJSContext;
+  function Save: TBytes;
+  var writer: IJSContext;
+  begin
+    writer := QuickJSFactory.NewContext;
+    Result := writer.Serialize(writer.Eval('({a:[19,23]})'));
+  end;
+begin
+  data := Save;
+  ctx := QuickJSFactory.NewContext;
+  ctx.SetGlobalProperty('state', ctx.Deserialize(data));
+  Assert.AreEqual(42, ctx.Eval('state.a[0]+state.a[1]').AsInteger);
+  Assert.WillRaise(procedure begin ctx.Deserialize(nil); end, EQuickJS);
+end;
+
+procedure TQuickJSInterfaceTests.ForeignFinalReleaseRunsCleanupOnce;
+var
+  handoff: IJSValue;
+  released: Integer;
+  worker: TThread;
+  procedure Prepare;
+  var ctx: IJSContext;
+  begin
+    ctx := QuickJSFactory.NewContext;
+    ctx.AddFinalizer(procedure begin TInterlocked.Increment(released); end);
+    handoff := ctx.Eval('({n:42})');
+  end;
+begin
+  released := 0;
+  Prepare;
+  worker := TThread.CreateAnonymousThread(procedure begin handoff := nil; end);
+  worker.FreeOnTerminate := False;
+  try
+    worker.Start;
+    Assert.AreEqual(Cardinal(WAIT_OBJECT_0), WaitForSingleObject(worker.Handle, 10000));
+    Assert.IsTrue(worker.FatalException = nil);
+    Assert.AreEqual(1, released);
+  finally
+    worker.Free;
+  end;
+end;
+
+procedure TQuickJSInterfaceTests.SharedValueSurvivesItsExecuteScope;
+var
+  session: IJSSharedContext;
+  value: IJSValue;
+  resultNumber: Integer;
+begin
+  session := QuickJSFactory.NewSharedContext;
+  session.Execute(procedure(ctx: IJSContext) begin value := ctx.Eval('42'); end);
+  Assert.WillRaise(procedure begin value.AsInteger; end, EQuickJS);
+  session.Execute(procedure(ctx: IJSContext) begin resultNumber := value.AsInteger; end);
+  Assert.AreEqual(42, resultNumber);
+  session := nil;
+  value := nil;
+end;
+
+procedure TQuickJSInterfaceTests.DebuggerCanReleaseLastClientInLineCallback;
+var
+  ctx: IJSContext;
+  dbg: IJSDebugger;
+  count: Integer;
+  procedure Attach;
+  begin
+    dbg := QuickJSFactory.NewDebugger(ctx);
+  end;
+begin
+  count := 0;
+  ctx := QuickJSFactory.NewContext;
+  Attach;
+  dbg.OnLine := procedure(const Sender: IJSDebugger; const FileName: string;
+    Line: Integer; PC: Pointer)
+    begin
+      Inc(count);
+      dbg := nil;
+    end;
+  dbg.Enable;
+  Assert.AreEqual(42, ctx.Eval('let x=40;' + sLineBreak + 'x+2').AsInteger);
+  Assert.AreEqual(1, count);
+  dbg := QuickJSFactory.NewDebugger(ctx);
+  Assert.IsFalse(dbg.Enabled);
+end;
+
+procedure TQuickJSInterfaceTests.ErrorInfoSurvivesExceptionHandler;
+var
+  ctx: IJSContext;
+  error: IJSErrorInfo;
+begin
+  ctx := QuickJSFactory.NewContext;
+  try
+    ctx.Eval('throw Error("broken")', 'info.js');
+  except
+    on E: EQuickJSScript do Assert.IsTrue(Supports(E, IJSErrorInfo, error));
+  end;
+  Assert.IsTrue(error <> nil);
+  CheckIdentity(error, IJSErrorInfo);
+  Assert.AreEqual('info.js', error.ScriptName);
+  Assert.IsTrue(error.Message.Contains('broken'));
+  Assert.IsTrue(error.Stack.Contains('info.js'));
+end;
+
+procedure TQuickJSInterfaceTests.SharedSessionCanBeReleasedInsideExecute;
+var
+  session: IJSSharedContext;
+  answer: Integer;
+begin
+  session := QuickJSFactory.NewSharedContext;
+  session.Execute(procedure(ctx: IJSContext)
+    begin session := nil; answer := ctx.Eval('42').AsInteger; end);
+  Assert.AreEqual(42, answer);
+end;
+
+procedure TQuickJSInterfaceTests.ContextCanBeReleasedInsideItsPromiseJob;
+var
+  ctx: IJSContext;
+  rt: IJSRuntime;
+  calls: Integer;
+  procedure Schedule;
+  begin
+    ctx := rt.NewContext;
+    ctx.RegisterFunction('drop', function(const Host: IJSContext; const This: IJSValue;
+      const Args: array of IJSValue): IJSValue
+      begin Inc(calls); ctx := nil; Result := nil; end);
+    ctx.Eval('Promise.resolve().then(drop)');
+  end;
+begin
+  calls := 0;
+  rt := QuickJSFactory.NewRuntime;
+  Schedule;
+  Assert.AreEqual(1, rt.RunJobs);
+  Assert.AreEqual(1, calls);
+  Assert.AreEqual(0, rt.ContextCount);
+end;
+
+procedure TQuickJSInterfaceTests.DebuggerInspectsRunningFrameThroughInterfaces;
+var
+  ctx: IJSContext;
+  dbg: IJSDebugger;
+  seen: Boolean;
+begin
+  ctx := QuickJSFactory.NewContext;
+  dbg := QuickJSFactory.NewDebugger(ctx);
+  dbg.AddBreakpoint('frames.js', 2);
+  dbg.PauseTimeout := 10;
+  dbg.PauseOnBreakpoint := False;
+  seen := False;
+  dbg.OnLine := procedure(const Sender: IJSDebugger; const FileName: string; Line: Integer; PC: Pointer)
+    begin
+      if Sender.BreakpointHit then
+        seen := Sender.Enabled and (Sender.StackDepth > 0) and Sender.StackTrace.IsObject and
+          Sender.Locals.IsObject and Sender.Closures.IsObject and (Sender.LastPC = PC) and
+          (Sender.LastFile = FileName) and (Sender.LastLine = Line);
+    end;
+  dbg.Enable;
+  ctx.Eval('let x=1;' + sLineBreak + 'x+1', 'frames.js');
+  Assert.IsTrue(seen);
+  Assert.IsTrue(dbg.HitCount > 0);
+  Assert.IsFalse(dbg.Paused);
+  Assert.IsFalse(dbg.PausedByTimeout);
+  dbg.Disable;
+  dbg.ClearBreakpoints;
+end;
+
+procedure TQuickJSInterfaceTests.ForeignDebuggerControlsWakePausedScript;
+  procedure RunControl(Interrupt: Boolean);
+  var
+    ctx: IJSContext;
+    debugger: IJSDebugger;
+    reachedLine: TEvent;
+    worker: TThread;
+    reason: string;
+  begin
+    ctx := QuickJSFactory.NewContext;
+    debugger := QuickJSFactory.NewDebugger(ctx);
+    reachedLine := TEvent.Create(nil, True, False, '');
+    try
+      debugger.OnLine := procedure(const Sender: IJSDebugger; const FileName: string;
+        Line: Integer; PC: Pointer)
+        begin
+          if Sender.HitCount = 1 then
+          begin
+            reachedLine.SetEvent;
+            Sender.Pause(5000);
+          end;
+        end;
+      debugger.Enable;
+      worker := TThread.CreateAnonymousThread(procedure
+        var deadline: UInt64;
+        begin
+          if reachedLine.WaitFor(5000) <> wrSignaled then
+            raise Exception.Create('Line hook timed out');
+          deadline := GetTickCount64 + 5000;
+          while not debugger.Paused do
+          begin
+            if GetTickCount64 >= deadline then raise Exception.Create('Pause timed out');
+            TThread.Yield;
+          end;
+          if Interrupt then debugger.Abort else debugger.Resume;
+        end);
+      worker.FreeOnTerminate := False;
+      try
+        worker.Start;
+        reason := '';
+        try
+          ctx.Eval('for (let i=0; i<10000; i++) {}');
+        except
+          on E: EQuickJSScript do reason := E.Message;
+        end;
+        Assert.AreEqual(Cardinal(WAIT_OBJECT_0), WaitForSingleObject(worker.Handle, 10000));
+        Assert.IsTrue(worker.FatalException = nil);
+        Assert.IsFalse(debugger.PausedByTimeout);
+        if Interrupt then Assert.IsTrue(reason.Contains('interrupted'))
+        else Assert.AreEqual('', reason);
+        Assert.AreEqual(42, ctx.Eval('42').AsInteger);
+      finally
+        worker.Free;
+      end;
+    finally
+      debugger.OnLine := nil;
+      reachedLine.Free;
+    end;
+  end;
+begin
+  RunControl(False);
+  RunControl(True);
+end;
+
+procedure TQuickJSInterfaceTests.EmbeddedNullKeysAreDistinctForGlobalsAndMethods;
+const
+  Key = 'name' + #0 + 'suffix';
+var
+  Ctx: IJSContext;
+  Parent: IJSValue;
+begin
+  Ctx := QuickJSFactory.NewContext;
+  Ctx.SetGlobalString('name', 'prefix');
+  Ctx.SetGlobalString(Key, 'whole');
+  Assert.AreEqual('prefix', Ctx.GetGlobalProperty('name').AsString);
+  Assert.AreEqual('whole', Ctx.Eval('globalThis["name\u0000suffix"]').AsString);
+  Ctx.Eval('globalThis["name\u0000suffix"] = 17');
+  Assert.AreEqual(17, Ctx.GetGlobalProperty(Key).AsInteger);
+  Parent := Ctx.NewObject;
+  Ctx.SetGlobalProperty('obj', Parent);
+  Ctx.RegisterFunction(Parent, Key,
+    function(const Host: IJSContext; const This: IJSValue;
+      const Args: array of IJSValue): IJSValue
+    begin
+      Result := Host.NewInteger(42);
+    end);
+  Assert.AreEqual(42, Ctx.Eval('obj["name\u0000suffix"]()').AsInteger);
+  Assert.IsTrue(Ctx.Eval('obj.name === undefined').AsBoolean);
+end;
+
+procedure TQuickJSInterfaceTests.UnsupportedEvalModesLeaveContextUsable;
+var
+  Ctx: IJSContext;
+begin
+  Ctx := QuickJSFactory.NewContext;
+  Ctx.SetGlobalProperty('counter', Ctx.NewInteger(0));
+  Assert.WillRaise(procedure begin Ctx.Eval('++counter', 'mode.js', 2); end, EQuickJS);
+  Assert.WillRaise(procedure begin Ctx.Compile('++counter', 'mode.js', 3); end, EQuickJS);
+  Assert.AreEqual(0, Ctx.GetGlobalProperty('counter').AsInteger);
+  Assert.AreEqual(1, Ctx.EvalCompiled(Ctx.Compile('++counter', 'ok.js')).AsInteger);
+end;
+
+procedure TQuickJSInterfaceTests.ManagedValuesAndRuntimeOperations;
+var
+  ctx: IJSContext;
+  rt: IJSRuntime;
+  fn, obj: IJSValue;
+  messages, error: string;
+begin
+  ctx := QuickJSFactory.NewContext;
+  rt := ctx.Runtime;
+  rt.SetMemoryLimit(8 * 1024 * 1024);
+  rt.SetMaxStackSize(256 * 1024);
+  rt.SetInterruptHandler(nil);
+  Assert.IsFalse(Assigned(rt.InterruptHandler));
+  Assert.IsFalse(rt.RunningJobs);
+  Assert.IsTrue(ctx.Null.IsNull);
+  Assert.IsTrue(ctx.Undefined.IsUndefined);
+  Assert.IsTrue(ctx.NewBoolean(True).IsBoolean);
+  Assert.IsTrue(ctx.NewDouble(1.5).IsNumber);
+  Assert.AreEqual(1.5, ctx.NewDouble(1.5).AsDouble, 0.0);
+  Assert.IsTrue(ctx.NewInteger(7).Kind = jvNumber);
+  Assert.AreEqual(Int64(7), ctx.NewInteger(7).AsInt64);
+  Assert.IsTrue(ctx.NewString('x').Clone.IsString);
+  Assert.IsFalse(ctx.NewArray.IsException);
+  Assert.IsTrue(ctx.GetGlobal.IsObject);
+  ctx.SetGlobalString('word','test');
+  fn := ctx.Compile('word.length','value.js');
+  Assert.AreEqual(4, ctx.EvalCompiled(fn).AsInteger);
+  obj := ctx.NewObject;
+  ctx.RegisterFunction(obj, 'id', function(const Host: IJSContext; const This: IJSValue;
+    const Args: array of IJSValue): IJSValue begin Result := This; end);
+  ctx.SetGlobalProperty('obj', obj);
+  Assert.IsTrue(ctx.Eval('obj.id()===obj').AsBoolean);
+  Assert.AreEqual(1, ctx.LiveFunctionCount);
+  fn := ctx.CreateFunction(function(const Host: IJSContext; const This: IJSValue;
+    const Args: array of IJSValue): IJSValue begin Result := Host.NewInteger(42); end);
+  Assert.AreEqual(42, ctx.Call(fn, []).AsInteger);
+  error := '';
+  try
+    ctx.Eval('throw Error("expected error")');
+  except
+    on E: EQuickJSScript do error := E.Message;
+  end;
+  Assert.IsTrue(error.Contains('expected error'));
+  Assert.AreEqual(error, ctx.LastError);
+  ctx.OverrideConsole(procedure(const Level, Text: string) begin messages := Level+Text; end);
+  try
+    ctx.InstallConsole;
+    ctx.Eval('console.log("ok")');
+    Assert.AreEqual('infook', messages);
+  finally
+    ctx.OverrideConsole(nil);
+  end;
+  rt.RunGC;
+end;
+
+procedure TQuickJSInterfaceTests.RttiEvictionCreatesFreshIdentityAndOldMethodStillWorks;
+var
+  model: THostModel;
+  procedure Exercise;
+  var
+    ctx: IJSContext;
+    bridge: IJSRtti;
+  begin
+    ctx := QuickJSFactory.NewContext;
+    bridge := QuickJSFactory.Rtti;
+    bridge.Expose(ctx, model, 'original');
+    ctx.SetGlobalProperty('again', bridge.Build(ctx, model));
+    Assert.IsTrue(ctx.Eval('original===again').AsBoolean);
+    bridge.Release(ctx, model);
+    ctx.SetGlobalProperty('fresh', bridge.Build(ctx, model));
+    Assert.IsTrue(ctx.Eval('original!==fresh').AsBoolean);
+    bridge.ReleaseAll(ctx);
+    Assert.AreEqual(42, ctx.Eval('original.Answer()').AsInteger);
+  end;
+begin
+  model := THostModel.Create;
+  try
+    Exercise;
+  finally
+    model.Free;
+  end;
+end;
+
+procedure TQuickJSInterfaceTests.RttiInterfaceUpgradeKeepsDetachedMethodOwnerAlive;
+var
+  ctx: IJSContext;
+  released: Integer;
+  procedure Publish;
+  var
+    service: IAnswer;
+    bridge: IJSRtti;
+  begin
+    service := TAnswer.Create(released);
+    bridge := QuickJSFactory.Rtti;
+    bridge.Expose(ctx, service as TObject, 'borrowed');
+    bridge.Expose(ctx, service, 'owned');
+    ctx.SetGlobalProperty('alias', bridge.Build(ctx, service));
+    Assert.IsTrue(ctx.Eval('borrowed===owned && alias===owned').AsBoolean);
+    Assert.IsTrue(ctx.Eval('typeof owned._Release==="undefined" && ' +
+      'typeof owned._AddRef==="undefined"').AsBoolean);
+    bridge.Release(ctx, service);
+    ctx.Eval('globalThis.call = owned.Answer; borrowed = owned = alias = null');
+  end;
+begin
+  released := 0;
+  ctx := QuickJSFactory.NewContext;
+  Publish;
+  Assert.AreEqual(0, released);
+  Assert.AreEqual(42, ctx.Eval('call()').AsInteger);
+  ctx.Eval('call=null');
+  ctx.Runtime.RunGC;
+  Assert.AreEqual(1, released);
+end;
+
+procedure TQuickJSInterfaceTests.PortConsoleAndModuleHooksUsePublicInterfaces;
+var
+  platform: IJSPlatform;
+  ctx: IJSContext;
+  logged: string;
+begin
+  platform := QuickJSFactory.Platform;
+  Assert.IsTrue(platform.Initialize);
+  Assert.AreEqual('', platform.LastError);
+  Assert.IsTrue(platform.Version <> '');
+  platform.SetFatalHandler(nil);
+  platform.SetLogHandler(procedure(Level: TQJSLogLevel; const Text: string)
+    begin
+      if Level = llWarn then logged := Text;
+    end);
+  try
+    ctx := QuickJSFactory.NewContext;
+    ctx.InstallConsole;
+    ctx.Eval('console.warn("public log")');
+    Assert.AreEqual('public log', logged);
+    ctx.SetModuleLoader(function(const ModuleName: string; out Source: string): Boolean
+      begin
+        Result := ModuleName = 'answer';
+        Source := 'export const answer = 42';
+      end);
+    ctx.EvalModule('import {answer} from "answer"; globalThis.observed=answer');
+    Assert.AreEqual(42, ctx.GetGlobalProperty('observed').AsInteger);
+  finally
+    platform.SetLogHandler(nil);
+  end;
+end;
+
+initialization
+  TDUnitX.RegisterTestFixture(TQuickJSInterfaceTests);
+
+end.

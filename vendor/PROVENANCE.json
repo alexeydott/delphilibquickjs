@@ -1,0 +1,16 @@
+{
+  "engine": "QuickJS",
+  "engine_version": "2021-03-27",
+  "release": {
+    "repo": "https://github.com/bellard/quickjs.git",
+    "commit": "b5e62895c619d4ffc75c9d822c8d85f1ece77e5b",
+    "commit_date": "2021-03-27"
+  },
+  "patches": [
+    "quickjs-fork.patch",
+    "quickjs-host.patch"
+  ],
+  "patches_description": "quickjs-fork.patch is the delta of the c-smile/quickjspp fork against the pinned release: JSX/JSXFragment support, pas_malloc/pas_free/pas_realloc and pas_assertfailed hooks, js_std_* helpers moved into the core, and the upstream bug fixes the fork carries.",
+  "host_layer": "ports/qjs_port.c implements every hook and libc service the patched engine needs",
+  "fork_distribution": "https://github.com/synopse/mORMot2/tree/2.4/res/static/libquickjs"
+}
