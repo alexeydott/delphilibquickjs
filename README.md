@@ -439,10 +439,11 @@ own ID, even if the same name is used again. Deserializing compiled code gets
 a new ID. An already instrumented compiled value publishes its map on
 `EvalCompiled` if the debugger attachment has changed.
 
-The debugger's statement instructions use QuickJS bytecode format version 6.
-Recompile version 5 executable bytecode from source with the engine build that
-will execute it. For plain data, `IJSContext.Deserialize` can read both
-versions 5 and 6. `IJSContext.Serialize` writes version 6.
+The engine writes executable bytecode version 7 and can load version 6 from
+the previous build. Recompile scripts from source to apply the updated class
+and declaration semantics. Version 5 executable bytecode requires recompilation.
+For plain data, `IJSContext.Deserialize` reads versions 5 and 6, and
+`IJSContext.Serialize` writes version 6.
 
 `AddBreakpoint` binds an exact position in the map. Lines and columns start at
 one. Columns count UTF-16 code units, so a tab counts once, a Cyrillic letter
@@ -480,6 +481,10 @@ result of the continued invocation. The [example build commands](examples/debugg
 cover direct DCC and MSBuild for both architectures.
 
 ## Tests
+
+The engine fork documents its 17 Test262 fixes, the two conflicting staging
+expectations and the commands for reproducing the full run.
+[QuickJS conformance notes](https://github.com/alexeydott/quickjs/blob/7344073048a93d21e25c03c4562e6026165d59b2/doc/test262-conformance.md)
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/test.py             # Build the engine and run four suites per architecture
