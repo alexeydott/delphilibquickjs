@@ -52,10 +52,11 @@ use a versioned interchange format.
 ## Use from Delphi
 
 Add `src` to the project's unit search path and include `QuickJS` in the
-`uses` clause. Delphi resolves the object paths in `src/quickjs.objects.inc`
-relative to the project directory. The supplied paths assume the project is two
-directories below the repository root, as in `examples/simple`. Adjust the
-paths if your application uses a different layout.
+`uses` clause. The object paths in `src/quickjs.objects.inc` work directly for
+projects two directories below the binding root, such as `examples/simple`.
+For projects elsewhere, pass the absolute directory that contains the target
+platform's objects to the compiler's object search path (`-O` or `DCC_ObjPath`).
+See the [external build example](examples/debugger/).
 
 ```pascal
 uses System.SysUtils, QuickJS;
@@ -425,6 +426,57 @@ waits indefinitely. Another thread holding an `IJSDebugger` reference can read
 interrupts the active run at the next engine check. The request is scoped to
 that run. The application's runtime interrupt handler can operate alongside the
 debugger.
+
+### Statement breakpoints and live expressions
+
+Query `IJSDebuggerEx` with `Supports` on the interface returned by
+`QuickJSFactory.NewDebugger`. Enable the debugger before compiling. `OnSource`
+runs after a successful instrumented compilation, before any of its code runs,
+including when `Eval` compiles and executes in a single call. The copied map
+includes positions inside functions that have yet to run. `TryGetSource`
+retrieves a map already published to this debugger. Each compilation gets its
+own ID, even if the same name is used again. Deserializing compiled code gets
+a new ID. An already instrumented compiled value publishes its map on
+`EvalCompiled` if the debugger attachment has changed.
+
+The new statement instructions use QuickJS bytecode format version 6. The
+reader rejects version 5. Recompile existing bytecode from source with the
+same engine build that will execute it.
+
+`AddBreakpoint` binds an exact position in the map. Lines and columns start at
+one. Columns count UTF-16 code units, so a tab counts once, a Cyrillic letter
+in the BMP counts once and a surrogate pair counts twice. CRLF advances one
+line. A position with no statement returns `False`. Whitespace, comments,
+empty statements, block braces and hoisted function declaration headers have
+no position of their own. Optimized-away code can lack a position as well.
+
+`OnPosition` runs before every visit, including repeat visits in a loop. Its
+return value requests a step stop. `OnStop` runs once per visit, in priority
+order `debugger;`, exact breakpoint, then step. Use `Frames(Stop.Id)` to compare
+the top activation ID and the stack between visits. For Step Into, request
+the next visit. For Step Over, request the next visit in the same activation
+or a caller after it returns. For Step Out, request the next visit with the
+original activation absent. For Run to Cursor, compare the source ID and
+coordinates. Breakpoints always stop before the statement.
+
+`EvaluateInFrame(Stop.Id, FrameIndex, Expression)` evaluates in the frame's
+lexical scope. Frame indices start at zero and include native calls. Native
+frames reject evaluation. An assignment changes the running frame. A thrown
+watch error becomes `EQuickJSScript` and the callback can catch it, evaluate
+another watch, then return to continue. Side effects completed before an
+error still apply. Watch execution suppresses debug callbacks. Stop tokens
+expire when the position callback pair returns or the debugger is resumed,
+aborted or disabled. Read frames and evaluate watches on the thread executing
+the callback. A returned `IJSValue` retains its context normally.
+
+Debug compilation retains lexical bindings for inspection, including bindings
+that regular compilation can optimize out. This can extend the lifetime of
+objects reachable through those bindings and affect `WeakRef` observations.
+
+The [standalone debugger example](examples/debugger/qjs_debugger.dpr) binds a
+point in `OnSource`, reads and writes a local in `OnStop`, then checks the
+result of the continued invocation. The [example build commands](examples/debugger/README.md)
+cover direct DCC and MSBuild for both architectures.
 
 ## Tests
 

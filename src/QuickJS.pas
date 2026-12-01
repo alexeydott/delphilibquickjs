@@ -42,6 +42,7 @@ type
   IJSRuntime = interface;
   IJSContext = interface;
   IJSDebugger = interface;
+  IJSDebuggerEx = interface;
   IJSRtti = interface;
   IJSSharedContext = interface;
   IJSFactory = interface;
@@ -56,6 +57,78 @@ type
   /// <summary>Receives a source location on the thread executing JavaScript. Inspect the current frame through Sender during this call.</summary>
   TJSLineEvent = reference to procedure(const Sender: IJSDebugger;
     const FileName: string; Line: Integer; PC: Pointer);
+
+  /// <summary>An executable position in one compilation.</summary>
+  TJSDebugPosition = record
+    /// <summary>Opaque compilation identifier in this runtime. Zero means unknown.</summary>
+    SourceId: UInt64;
+    /// <summary>One-based source line. CRLF advances one line. Zero means unknown.</summary>
+    Line: Integer;
+    /// <summary>One-based UTF-16 column. Tabs count once and a surrogate pair counts twice. Zero means unknown.</summary>
+    Column: Integer;
+    /// <summary>True if this position is the debugger keyword of a debugger statement.</summary>
+    IsDebuggerStatement: Boolean;
+  end;
+
+  /// <summary>A copied source map published before executing the compilation.</summary>
+  TJSDebugSource = record
+    /// <summary>Opaque identifier of this compilation, even if its name repeats.</summary>
+    Id: UInt64;
+    /// <summary>Source name supplied when compiling or evaluating the script.</summary>
+    FileName: string;
+    /// <summary>Exact bindable positions, including those of functions that have yet to run.</summary>
+    Positions: TArray<TJSDebugPosition>;
+  end;
+
+  /// <summary>Reason reported by the precise debugger.</summary>
+  TJSDebugStopReason = (
+    /// <summary>Reachable position sent to OnPosition for a stepping decision.</summary>
+    jdrPosition,
+    /// <summary>A debugger statement, which takes precedence over other reasons.</summary>
+    jdrDebuggerStatement,
+    /// <summary>An exact breakpoint, which takes precedence over a requested step.</summary>
+    jdrBreakpoint,
+    /// <summary>A stop requested by returning True from OnPosition.</summary>
+    jdrStep
+  );
+
+  /// <summary>One visit to a position, before its statement executes.</summary>
+  TJSDebugStop = record
+    /// <summary>Token valid for inspection on the executing thread during this callback pair, until Resume, Abort, or Disable.</summary>
+    Id: UInt64;
+    /// <summary>The executable source position about to run.</summary>
+    Position: TJSDebugPosition;
+    /// <summary>The source name supplied at compilation.</summary>
+    FileName: string;
+    /// <summary>The reason for delivery to OnPosition or OnStop.</summary>
+    Reason: TJSDebugStopReason;
+  end;
+
+  /// <summary>A copy of one stack frame's metadata at a stop.</summary>
+  TJSDebugFrame = record
+    /// <summary>Zero-based stack index, including native frames. Zero is the top.</summary>
+    Index: Integer;
+    /// <summary>Activation identifier stable during this invocation, including recursive calls.</summary>
+    Id: UInt64;
+    /// <summary>Function name, or empty if unavailable.</summary>
+    Name: string;
+    /// <summary>Source name, or empty if unavailable.</summary>
+    FileName: string;
+    /// <summary>Current statement for the top frame and call-site position for a suspended caller.</summary>
+    Position: TJSDebugPosition;
+    /// <summary>True for a native frame, which cannot evaluate JavaScript expressions.</summary>
+    IsNative: Boolean;
+  end;
+
+  /// <summary>Receives a copied source map on the compilation thread. Exact breakpoints can be added here before Eval executes the script.</summary>
+  TJSDebugSourceEvent = reference to procedure(const Sender: IJSDebuggerEx;
+    const Source: TJSDebugSource);
+  /// <summary>Receives every visit on the executing thread. Return True to request a step stop at this position.</summary>
+  TJSDebugPositionEvent = reference to function(const Sender: IJSDebuggerEx;
+    const Stop: TJSDebugStop): Boolean;
+  /// <summary>Receives one synchronous stop on the executing thread. Returning continues execution.</summary>
+  TJSDebugStopEvent = reference to procedure(const Sender: IJSDebuggerEx;
+    const Stop: TJSDebugStop);
 
   /// <summary>A managed reference to a JavaScript value.</summary>
   IJSValue = interface(IUnknown)
@@ -416,6 +489,44 @@ type
     property OnLine: TJSLineEvent read GetOnLine write SetOnLine;
   end;
 
+  /// <summary>Precise source positions and live-frame inspection. Query via Supports on the factory's IJSDebugger.</summary>
+  /// <remarks>Enable the legacy debugger before compiling. Use the context's executing thread for
+  /// callbacks and inspection. Returning from a callback continues the same invocation. As with OnLine,
+  /// the native callback boundary contains uncaught Delphi exceptions. Handle watch errors within the callback.</remarks>
+  IJSDebuggerEx = interface(IUnknown)
+    ['{8D3A3ACF-F3F0-48E5-884F-48EFB734E454}']
+    /// <summary>Copies the source map previously published to this debugger. Returns False for an unknown SourceId.</summary>
+    function TryGetSource(SourceId: UInt64; out Source: TJSDebugSource): Boolean;
+    /// <summary>Binds an exact one-based Line and UTF-16 Column in SourceId. Returns False and an empty BoundPosition for missing positions, including whitespace and comments.</summary>
+    function AddBreakpoint(SourceId: UInt64; Line, Column: Integer;
+      out BoundPosition: TJSDebugPosition): Boolean;
+    /// <summary>Removes precise and legacy line breakpoints.</summary>
+    procedure ClearBreakpoints;
+    /// <summary>Copies the stack with index zero at the top. An expired StopId or a call outside the executing thread raises EQuickJS.</summary>
+    function Frames(StopId: UInt64): TArray<TJSDebugFrame>;
+    /// <summary>Evaluates Expression in FrameIndex of StopId, including live assignments. The result retains its context. Invalid stops or frames raise EQuickJS, and JavaScript errors raise EQuickJSScript.</summary>
+    function EvaluateInFrame(StopId: UInt64; FrameIndex: Integer;
+      const Expression: string): IJSValue;
+    /// <summary>Gets the callback for successful instrumented compilations.</summary>
+    function GetOnSource: TJSDebugSourceEvent;
+    /// <summary>Sets the callback for successful instrumented compilations.</summary>
+    procedure SetOnSource(const Value: TJSDebugSourceEvent);
+    /// <summary>Gets the callback that observes every executable position for stepping.</summary>
+    function GetOnPosition: TJSDebugPositionEvent;
+    /// <summary>Sets the callback that observes every executable position for stepping.</summary>
+    procedure SetOnPosition(const Value: TJSDebugPositionEvent);
+    /// <summary>Gets the callback for debugger statements, breakpoints and requested steps.</summary>
+    function GetOnStop: TJSDebugStopEvent;
+    /// <summary>Sets the callback for debugger statements, breakpoints and requested steps.</summary>
+    procedure SetOnStop(const Value: TJSDebugStopEvent);
+    /// <summary>Runs before any code from the compilation. The source map is retained for the lifetime of this debugger.</summary>
+    property OnSource: TJSDebugSourceEvent read GetOnSource write SetOnSource;
+    /// <summary>Runs before OnStop at a visit and may request a step stop. Live frames can be inspected in both callbacks.</summary>
+    property OnPosition: TJSDebugPositionEvent read GetOnPosition write SetOnPosition;
+    /// <summary>Runs at most once per visit. Priority is debugger statement, exact breakpoint, then step.</summary>
+    property OnStop: TJSDebugStopEvent read GetOnStop write SetOnStop;
+  end;
+
   /// <summary>Publishes Delphi objects with extended RTTI.</summary>
   /// <remarks>Call from the context owner or inside shared Execute. The application
   /// owns a borrowed TObject. Passing IUnknown retains its implementing Delphi object.</remarks>
@@ -748,13 +859,28 @@ type
     function Deserialize(const Data: TBytes): IJSValue;
   end;
 
-  TManagedDebugger = class(TWeakTarget, IJSDebugger)
+  TManagedDebugger = class(TWeakTarget, IJSDebugger, IJSDebuggerEx)
   private
     FCtx: TManagedContext;
     FKeepContext: IJSContext;
     FNative: TQJSDebugger;
     FNativeOwner: IJSNativeDebugger;
     FOnLine: TJSLineEvent;
+    FSources: TDictionary<UInt64, TJSDebugSource>;
+    FPositions: TList<TJSDebugPosition>;
+    FOnSource: TJSDebugSourceEvent;
+    FOnPosition: TJSDebugPositionEvent;
+    FOnStop: TJSDebugStopEvent;
+    FStopId: UInt64;
+    FStopThread: Integer;
+    FDispatchingPosition: Boolean;
+    FCurrentPosition: TJSDebugPosition;
+    procedure SourceCompiled(SourceId: UInt64; const FileName: string;
+      Points: PJSDebuggerPoint; Count: UInt32);
+    procedure PositionReached(SourceId: UInt64; const FileName: string;
+      Line, Column: Integer; IsDebuggerStatement: Boolean);
+    function MatchesPosition(const Position: TJSDebugPosition): Boolean;
+    procedure RequireStop(StopId: UInt64);
     constructor Create(Context: TManagedContext);
     destructor Destroy; override;
   public
@@ -763,7 +889,19 @@ type
     procedure ClearBreakpoints;
     procedure Resume;
     procedure Abort;
-    procedure AddBreakpoint(const FileName: string; Line: Integer);
+    procedure AddBreakpoint(const FileName: string; Line: Integer); overload;
+    function AddBreakpoint(SourceId: UInt64; Line, Column: Integer;
+      out BoundPosition: TJSDebugPosition): Boolean; overload;
+    function TryGetSource(SourceId: UInt64; out Source: TJSDebugSource): Boolean;
+    function Frames(StopId: UInt64): TArray<TJSDebugFrame>;
+    function EvaluateInFrame(StopId: UInt64; FrameIndex: Integer;
+      const Expression: string): IJSValue;
+    function GetOnSource: TJSDebugSourceEvent;
+    procedure SetOnSource(const Value: TJSDebugSourceEvent);
+    function GetOnPosition: TJSDebugPositionEvent;
+    procedure SetOnPosition(const Value: TJSDebugPositionEvent);
+    function GetOnStop: TJSDebugStopEvent;
+    procedure SetOnStop(const Value: TJSDebugStopEvent);
     function BreakpointHit: Boolean;
     procedure Pause(Timeout: Cardinal = $FFFFFFFF);
     function StackDepth: Integer;
@@ -1713,6 +1851,8 @@ begin
   FKeepContext := Context;
   FCtx := Context;
   guard.Enter(Context.FRuntime);
+  FSources := TDictionary<UInt64, TJSDebugSource>.Create;
+  FPositions := TList<TJSDebugPosition>.Create;
   FNative := TQJSDebugger.Create(Context.FNative);
   FNativeOwner := FNative;
   FNative.AcquireLifetime := PinUnknown;
@@ -1721,6 +1861,16 @@ begin
     begin
       handler := FOnLine;
       if Assigned(handler) then handler(Self, FileName, Line, PC);
+    end;
+  FNative.OnSource := procedure(SourceId: UInt64; const FileName: string;
+    Points: PJSDebuggerPoint; Count: UInt32)
+    begin
+      SourceCompiled(SourceId, FileName, Points, Count);
+    end;
+  FNative.OnPosition := procedure(SourceId: UInt64; const FileName: string;
+    Line, Column: Integer; IsDebuggerStatement: Boolean)
+    begin
+      PositionReached(SourceId, FileName, Line, Column, IsDebuggerStatement);
     end;
 end;
 
@@ -1733,6 +1883,8 @@ begin
     guard.Enter(FCtx.FRuntime, amCleanup);
     FNativeOwner := nil;
   end;
+  FPositions.Free;
+  FSources.Free;
   inherited;
 end;
 
@@ -2222,6 +2374,7 @@ var
   guard: TEngineGuard;
 begin
   guard.Enter(FCtx.FRuntime, amCall, Self);
+  TInterlocked.Exchange(FStopThread, 0);
   FNative.Disable;
 end;
 
@@ -2231,15 +2384,18 @@ var
 begin
   guard.Enter(FCtx.FRuntime, amCall, Self);
   FNative.ClearBreakpoints;
+  FPositions.Clear;
 end;
 
 procedure TManagedDebugger.Resume;
 begin
+  TInterlocked.Exchange(FStopThread, 0);
   FNative.Resume;
 end;
 
 procedure TManagedDebugger.Abort;
 begin
+  TInterlocked.Exchange(FStopThread, 0);
   FNative.Abort;
 end;
 
@@ -2249,6 +2405,210 @@ var
 begin
   guard.Enter(FCtx.FRuntime, amCall, Self);
   FNative.AddBreakpoint(FileName, Line);
+end;
+
+function TManagedDebugger.MatchesPosition(const Position: TJSDebugPosition): Boolean;
+var
+  breakpoint: TJSDebugPosition;
+begin
+  for breakpoint in FPositions do
+    if (breakpoint.SourceId = Position.SourceId) and (breakpoint.Line = Position.Line) and
+       (breakpoint.Column = Position.Column) then Exit(True);
+  Result := False;
+end;
+
+function TManagedDebugger.AddBreakpoint(SourceId: UInt64; Line, Column: Integer;
+  out BoundPosition: TJSDebugPosition): Boolean;
+var
+  guard: TEngineGuard;
+  source: TJSDebugSource;
+  position: TJSDebugPosition;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  BoundPosition := Default(TJSDebugPosition);
+  if not FSources.TryGetValue(SourceId, source) then Exit(False);
+  for position in source.Positions do
+    if (position.Line = Line) and (position.Column = Column) then
+    begin
+      BoundPosition := position;
+      if not MatchesPosition(position) then FPositions.Add(position);
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+function TManagedDebugger.TryGetSource(SourceId: UInt64; out Source: TJSDebugSource): Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FSources.TryGetValue(SourceId, Source);
+  if Result then
+    Source.Positions := Copy(Source.Positions)
+  else
+    Source := Default(TJSDebugSource);
+end;
+
+procedure TManagedDebugger.SourceCompiled(SourceId: UInt64; const FileName: string;
+  Points: PJSDebuggerPoint; Count: UInt32);
+var
+  source: TJSDebugSource;
+  i: Integer;
+  handler: TJSDebugSourceEvent;
+begin
+  source.Id := SourceId;
+  source.FileName := FileName;
+  SetLength(source.Positions, Count);
+  for i := 0 to High(source.Positions) do
+  begin
+    source.Positions[i].SourceId := SourceId;
+    source.Positions[i].Line := Points^.Line;
+    source.Positions[i].Column := Points^.Column;
+    source.Positions[i].IsDebuggerStatement := Points^.Kind = 1;
+    Inc(Points);
+  end;
+  FSources.AddOrSetValue(SourceId, source);
+  handler := FOnSource;
+  if Assigned(handler) then
+  begin
+    source.Positions := Copy(source.Positions);
+    handler(Self, source);
+  end;
+end;
+
+procedure TManagedDebugger.PositionReached(SourceId: UInt64; const FileName: string;
+  Line, Column: Integer; IsDebuggerStatement: Boolean);
+var
+  stop: TJSDebugStop;
+  onPosition: TJSDebugPositionEvent;
+  onStop: TJSDebugStopEvent;
+  step: Boolean;
+begin
+  if FDispatchingPosition then Exit;
+  onPosition := FOnPosition;
+  onStop := FOnStop;
+  if not (Assigned(onPosition) or Assigned(onStop)) then Exit;
+
+  Inc(FStopId);
+  stop.Id := FStopId;
+  stop.FileName := FileName;
+  stop.Position.SourceId := SourceId;
+  stop.Position.Line := Line;
+  stop.Position.Column := Column;
+  stop.Position.IsDebuggerStatement := IsDebuggerStatement;
+  stop.Reason := jdrPosition;
+  FCurrentPosition := stop.Position;
+  FDispatchingPosition := True;
+  TInterlocked.Exchange(FStopThread, Integer(GetCurrentThreadId));
+  try
+    step := Assigned(onPosition) and onPosition(Self, stop);
+    if not Assigned(onStop) or (TInterlocked.CompareExchange(FStopThread, 0, 0) = 0) then Exit;
+    if IsDebuggerStatement then
+      stop.Reason := jdrDebuggerStatement
+    else if MatchesPosition(stop.Position) then
+      stop.Reason := jdrBreakpoint
+    else if step then
+      stop.Reason := jdrStep
+    else
+      Exit;
+    onStop(Self, stop);
+  finally
+    TInterlocked.Exchange(FStopThread, 0);
+    FDispatchingPosition := False;
+  end;
+end;
+
+procedure TManagedDebugger.RequireStop(StopId: UInt64);
+begin
+  if (TInterlocked.CompareExchange(FStopThread, 0, 0) <> Integer(GetCurrentThreadId)) or
+     (StopId = 0) or (StopId <> FStopId) then
+    raise EQuickJS.Create('The debugger stop is unavailable on this thread');
+end;
+
+function TManagedDebugger.Frames(StopId: UInt64): TArray<TJSDebugFrame>;
+var
+  guard: TEngineGuard;
+  i: Integer;
+  frame: TQJSFrame;
+begin
+  RequireStop(StopId);
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  SetLength(Result, FNative.StackDepth);
+  for i := 0 to High(Result) do
+  begin
+    frame := FNative.Frame(i);
+    Result[i].Index := i;
+    Result[i].Id := frame.Id;
+    Result[i].FileName := frame.FileName;
+    Result[i].Name := frame.Name;
+    Result[i].Position.SourceId := frame.SourceId;
+    Result[i].Position.Line := frame.Line;
+    Result[i].Position.Column := frame.Column;
+    if i = 0 then Result[i].Position := FCurrentPosition;
+    Result[i].IsNative := frame.IsNative;
+  end;
+end;
+
+function TManagedDebugger.EvaluateInFrame(StopId: UInt64; FrameIndex: Integer;
+  const Expression: string): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  RequireStop(StopId);
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  if (FrameIndex < 0) or (FrameIndex >= FNative.StackDepth) then
+    raise EQuickJS.Create('The debugger frame index is out of range');
+  if FNative.Frame(FrameIndex).IsNative then
+    raise EQuickJS.Create('Cannot evaluate JavaScript in a native debugger frame');
+  Result := FCtx.Own(FNative.EvaluateInFrame(FrameIndex, Expression));
+end;
+
+function TManagedDebugger.GetOnSource: TJSDebugSourceEvent;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FOnSource;
+end;
+
+procedure TManagedDebugger.SetOnSource(const Value: TJSDebugSourceEvent);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FOnSource := Value;
+end;
+
+function TManagedDebugger.GetOnPosition: TJSDebugPositionEvent;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FOnPosition;
+end;
+
+procedure TManagedDebugger.SetOnPosition(const Value: TJSDebugPositionEvent);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FOnPosition := Value;
+end;
+
+function TManagedDebugger.GetOnStop: TJSDebugStopEvent;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  Result := FOnStop;
+end;
+
+procedure TManagedDebugger.SetOnStop(const Value: TJSDebugStopEvent);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FCtx.FRuntime, amCall, Self);
+  FOnStop := Value;
 end;
 
 function TManagedDebugger.BreakpointHit: Boolean;

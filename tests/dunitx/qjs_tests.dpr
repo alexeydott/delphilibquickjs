@@ -10,6 +10,7 @@ uses
   QuickJS.Internal.Platform in '..\..\src\QuickJS.Internal.Platform.pas',
   QuickJS.Internal.Context in '..\..\src\QuickJS.Internal.Context.pas',
   QuickJS in '..\..\src\QuickJS.pas',
+  QuickJS.DebuggerTests in '..\QuickJS.DebuggerTests.pas',
   QuickJS.InterfaceTests in '..\QuickJS.InterfaceTests.pas',
   QuickJS.ThreadTests in '..\QuickJS.ThreadTests.pas',
   QuickJS.Tests in '..\QuickJS.Tests.pas';

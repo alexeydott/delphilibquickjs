@@ -476,11 +476,45 @@ type
   /// <summary>Native per-line debugger callback receiving the source file atom, line and program counter.</summary>
   TJSDebuggerLineEvent = function(ctx: PJSContext; fileName: UInt32;
     lineNo: UInt32; pc: PByte): JS_BOOL; cdecl;
+  /// <summary>One entry of a borrowed compilation map. Fields are 32-bit C values.</summary>
+  TJSDebuggerPoint = record
+    /// <summary>One-based source line.</summary>
+    Line: UInt32;
+    /// <summary>One-based UTF-16 column.</summary>
+    Column: UInt32;
+    /// <summary>Zero for an ordinary position, one for a debugger statement.</summary>
+    Kind: UInt32;
+  end;
+  /// <summary>Pointer to the first entry of a borrowed map.</summary>
+  PJSDebuggerPoint = ^TJSDebuggerPoint;
+  /// <summary>Receives a successful compilation and its map before any of its code executes.</summary>
+  TJSDebuggerSourceEvent = procedure(ctx: PJSContext; SourceId: UInt64;
+    FileName: UInt32; Points: PJSDebuggerPoint; Count: UInt32); cdecl;
+  /// <summary>Receives a reached position before executing the corresponding statement.</summary>
+  TJSDebuggerPositionEvent = procedure(ctx: PJSContext; SourceId: UInt64;
+    FileName, Line, Column, Kind: UInt32; PC: PByte); cdecl;
 
 /// <summary>Enables or disables line instrumentation for code compiled by the context.</summary>
 procedure JS_SetDebuggerMode(ctx: PJSContext; onoff: JS_BOOL); cdecl; external name JS_SYM_PREFIX + 'JS_SetDebuggerMode';
 /// <summary>Installs or clears the native line callback for a context.</summary>
 procedure JS_SetBreakpointHandler(ctx: PJSContext; handler: TJSDebuggerLineEvent); cdecl; external name JS_SYM_PREFIX + 'JS_SetBreakpointHandler';
+/// <summary>Installs or clears the precise debugger callbacks for a context.</summary>
+procedure JS_SetDebuggerHandlers(ctx: PJSContext; Source: TJSDebuggerSourceEvent;
+  Position: TJSDebuggerPositionEvent); cdecl; external name JS_SYM_PREFIX + 'JS_SetDebuggerHandlers';
+/// <summary>Reads frame metadata during a position callback. Returned atoms are borrowed.</summary>
+function JS_DebuggerGetFrame(ctx: PJSContext; StackIndex: Integer;
+  out FrameId, SourceId: UInt64; out FileName, FunctionName: UInt32;
+  out Line, Column, IsNative: Integer): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_DebuggerGetFrame';
+/// <summary>Evaluates UTF-8 text in a live frame. Returns zero with an owned ResultValue, or minus one with an owned ExceptionValue.</summary>
+function JS_DebuggerEvalInFrame(ctx: PJSContext; StackIndex: Integer;
+  Input: PAnsiChar; InputLength: NativeUInt; out ResultValue,
+  ExceptionValue: JSValue): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_DebuggerEvalInFrame';
+/// <summary>Suspends debugger hooks and transfers the pending exception state to the caller until PopInspection.</summary>
+function JS_DebuggerPushInspection(ctx: PJSContext; out SavedException: JSValue;
+  out Uncatchable: Integer): UInt32; cdecl; external name JS_SYM_PREFIX + 'JS_DebuggerPushInspection';
+/// <summary>Restores the hook depth and consumes the exception state returned by PushInspection.</summary>
+procedure JS_DebuggerPopInspection(ctx: PJSContext; PreviousDepth: UInt32;
+  SavedException: PJSValueConst; Uncatchable: Integer); cdecl; external name JS_SYM_PREFIX + 'JS_DebuggerPopInspection';
 /// <summary>Converts an atom to a string buffer released with JS_FreeCString.</summary>
 function JS_AtomToCString(ctx: PJSContext; atom: UInt32): PAnsiChar; cdecl; external name JS_SYM_PREFIX + 'qjs_atom_to_cstring';
 /// <summary>Returns the number of frames in the current native JS call stack.</summary>

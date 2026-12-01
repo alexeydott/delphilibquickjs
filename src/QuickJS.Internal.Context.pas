@@ -207,6 +207,8 @@ type
   public
     /// <summary>raises EQuickJSScript for the pending engine exception</summary>
     procedure CheckPending(const FileName: string = '');
+    /// <summary>Consumes an owned JavaScript exception and raises EQuickJSScript with its details.</summary>
+    procedure RaiseScriptException(ExceptionValue: JSValue; const FileName: string);
   protected
     /// <summary>takes a free table slot and binds it to this context</summary>
     function AllocCallbackSlot(const Callback: TJSCallback;
@@ -1137,15 +1139,20 @@ begin
 end;
 
 procedure TJSContext.CheckPending(const FileName: string);
+begin
+  GetHandle;
+  RaiseScriptException(JS_GetException(FHandle), FileName);
+end;
+
+procedure TJSContext.RaiseScriptException(ExceptionValue: JSValue; const FileName: string);
 var
-  exc: JSValue;
   text, stack, scriptName: string;
   function ErrorProperty(const Name: PAnsiChar): string;
   var
     v: JSValue;
   begin
     Result := '';
-    v := JS_GetPropertyStr(FHandle, exc, Name);
+    v := JS_GetPropertyStr(FHandle, ExceptionValue, Name);
     try
       if qjs_is_exception(v) then
         qjs_free_value(FHandle, JS_GetException(FHandle))
@@ -1157,23 +1164,21 @@ var
   end;
 
 begin
-  GetHandle;
-  exc := JS_GetException(FHandle);
   try
-    if not TryValueText(FHandle, exc, text) then
+    if not TryValueText(FHandle, ExceptionValue, text) then
     begin
       qjs_free_value(FHandle, JS_GetException(FHandle));
       text := 'unknown JavaScript exception';
     end;
     scriptName := FileName;
-    if JS_IsError(FHandle, exc) <> 0 then
+    if JS_IsError(FHandle, ExceptionValue) <> 0 then
     begin
       if scriptName = '' then
         scriptName := ErrorProperty('fileName');
       stack := ErrorProperty('stack');
     end;
   finally
-    qjs_free_value(FHandle, exc);
+    qjs_free_value(FHandle, ExceptionValue);
   end;
   if scriptName = '' then
     scriptName := 'script';

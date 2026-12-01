@@ -1,0 +1,22 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ProjectGuid>{14EEE69F-BE96-4B54-AE77-E78A84D97920}</ProjectGuid>
+    <MainSource>qjs_debugger.dpr</MainSource>
+    <AppType>Console</AppType>
+    <FrameworkType>None</FrameworkType>
+    <TargetedPlatforms>3</TargetedPlatforms>
+    <Config Condition="'$(Config)' == ''">Release</Config>
+    <Platform Condition="'$(Platform)' == ''">Win32</Platform>
+    <QuickJSRoot Condition="'$(QuickJSRoot)' == ''">$(MSBuildProjectDirectory)\..\..</QuickJSRoot>
+    <DCC_UnitSearchPath>$(QuickJSRoot)\src;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+    <DCC_ObjPath>$(QuickJSRoot)\lib\$(Platform);$(DCC_ObjPath)</DCC_ObjPath>
+    <DCC_ExeOutput>$(MSBuildProjectDirectory)\$(Platform)\$(Config)</DCC_ExeOutput>
+    <DCC_DcuOutput>$(DCC_ExeOutput)\dcu</DCC_DcuOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <DelphiCompile Include="$(MainSource)">
+      <MainSource>MainSource</MainSource>
+    </DelphiCompile>
+  </ItemGroup>
+  <Import Project="$(BDS)\Bin\CodeGear.Delphi.Targets" />
+</Project>

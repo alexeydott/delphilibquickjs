@@ -44,6 +44,29 @@ type
   /// <summary>called for every executed line while the debugger is enabled</summary>
   TQJSLineEvent = reference to procedure(Sender: TObject;
     const FileName: string; Line: Integer; PC: Pointer);
+  /// <summary>Receives a borrowed source map before the script first executes.</summary>
+  TQJSSourceEvent = reference to procedure(SourceId: UInt64; const FileName: string;
+    Points: PJSDebuggerPoint; Count: UInt32);
+  /// <summary>Receives an executable position before the corresponding statement.</summary>
+  TQJSPositionEvent = reference to procedure(SourceId: UInt64; const FileName: string;
+    Line, Column: Integer; IsDebuggerStatement: Boolean);
+  /// <summary>Native data copied from a live frame.</summary>
+  TQJSFrame = record
+    /// <summary>Activation identifier.</summary>
+    Id: UInt64;
+    /// <summary>Compilation identifier, or zero if unavailable.</summary>
+    SourceId: UInt64;
+    /// <summary>Source name, or empty when unavailable.</summary>
+    FileName: string;
+    /// <summary>Function name, or empty when unavailable.</summary>
+    Name: string;
+    /// <summary>One-based source line, or zero if unavailable.</summary>
+    Line: Integer;
+    /// <summary>One-based UTF-16 column, or zero if unavailable.</summary>
+    Column: Integer;
+    /// <summary>True for native frames.</summary>
+    IsNative: Boolean;
+  end;
 
   /// <summary>A source-line breakpoint matched against line events in a debug-enabled context.</summary>
   TQJSBreakpoint = record
@@ -62,6 +85,9 @@ type
     FEnabled: Boolean;
     FBreakpoints: TList<TQJSBreakpoint>;
     FOnLine: TQJSLineEvent;
+    FOnSource: TQJSSourceEvent;
+    FOnPosition: TQJSPositionEvent;
+    FPositionPC: PByte;
     FLastFile: string;
     FLastLine: Integer;
     FLastPC: Pointer;
@@ -103,6 +129,10 @@ type
     function Locals(StackIndex: Integer = 0): TJSValue;
     /// <summary>closure variables of a frame as a JS object</summary>
     function Closures(StackIndex: Integer = 0): TJSValue;
+    /// <summary>Returns one frame by zero-based index during a position event.</summary>
+    function Frame(StackIndex: Integer): TQJSFrame;
+    /// <summary>Evaluates expression text in a live JavaScript frame and returns an owned value.</summary>
+    function EvaluateInFrame(StackIndex: Integer; const Expression: string): TJSValue;
     /// <summary>blocks the script on the current thread until Resume is called from
     /// another thread (or the timeout expires); call from OnLine</summary>
     procedure Pause(Timeout: Cardinal = QJS_WAIT_FOREVER);
@@ -118,6 +148,10 @@ type
     property Enabled: Boolean read FEnabled;
     /// <summary>called for every executed line while enabled</summary>
     property OnLine: TQJSLineEvent read FOnLine write FOnLine;
+    /// <summary>Called before a debug-enabled compilation first executes.</summary>
+    property OnSource: TQJSSourceEvent read FOnSource write FOnSource;
+    /// <summary>Called before executing an instrumented statement.</summary>
+    property OnPosition: TQJSPositionEvent read FOnPosition write FOnPosition;
     /// <summary>script name of the last executed line</summary>
     property LastFile: string read FLastFile;
     /// <summary>line number of the last executed line</summary>
@@ -140,39 +174,87 @@ type
 
 implementation
 
+function AtomText(ctx: PJSContext; atom: UInt32): string;
+var
+  name: PAnsiChar;
+begin
+  Result := '';
+  if atom = 0 then Exit;
+  name := JS_AtomToCString(ctx, atom);
+  if name <> nil then
+  try
+    Result := UTF8ToUnicodeString(RawByteString(name));
+  finally
+    JS_FreeCString(ctx, name);
+  end;
+end;
+
+function AcquireDebugger(ctx: PJSContext; out Keep: IInterface): TQJSDebugger;
+var
+  host: TJSContext;
+begin
+  Result := nil;
+  host := TJSContext(JS_GetContextOpaque(ctx));
+  if (host = nil) or not (host.Debugger is TQJSDebugger) then Exit;
+  Result := TQJSDebugger(host.Debugger);
+  if Assigned(Result.AcquireLifetime) then
+  begin
+    Keep := Result.AcquireLifetime();
+    if Keep = nil then Result := nil;
+  end;
+end;
+
 function LineTrampoline(ctx: PJSContext; fileNameAtom: UInt32;
   lineNo: UInt32; pc: PByte): JS_BOOL; cdecl;
 var
-  host: TJSContext;
   dbg: TQJSDebugger;
   keep: IInterface;
-  name: PAnsiChar;
-  text: string;
 begin
   Result := 0;
   try
-    host := TJSContext(JS_GetContextOpaque(ctx));
-    if (host = nil) or not (host.Debugger is TQJSDebugger) then
-      Exit;
-    dbg := TQJSDebugger(host.Debugger);
-    if Assigned(dbg.AcquireLifetime) then
-    begin
-      keep := dbg.AcquireLifetime();
-      if keep = nil then Exit;
-    end;
-    text := '';
-    name := JS_AtomToCString(ctx, fileNameAtom);
-    if name <> nil then
-    try
-      text := UTF8ToUnicodeString(RawByteString(name));
-    finally
-      JS_FreeCString(ctx, name);
-    end;
-    if dbg.DoLine(text, lineNo, pc) then
+    dbg := AcquireDebugger(ctx, keep);
+    if (dbg <> nil) and dbg.DoLine(AtomText(ctx, fileNameAtom), lineNo, pc) then
       Result := 1;
   except
     // never let a Delphi exception unwind through the C interpreter
     Result := 0;
+  end;
+end;
+
+procedure SourceTrampoline(ctx: PJSContext; SourceId: UInt64;
+  FileName: UInt32; Points: PJSDebuggerPoint; Count: UInt32); cdecl;
+var
+  dbg: TQJSDebugger;
+  keep: IInterface;
+begin
+  try
+    dbg := AcquireDebugger(ctx, keep);
+    if (dbg <> nil) and Assigned(dbg.FOnSource) then
+      dbg.FOnSource(SourceId, AtomText(ctx, FileName), Points, Count);
+  except
+    // Delphi exceptions cannot unwind C stack frames.
+  end;
+end;
+
+procedure PositionTrampoline(ctx: PJSContext; SourceId: UInt64;
+  FileName, Line, Column, Kind: UInt32; PC: PByte); cdecl;
+var
+  dbg: TQJSDebugger;
+  keep: IInterface;
+  previousPC: PByte;
+begin
+  try
+    dbg := AcquireDebugger(ctx, keep);
+    if (dbg = nil) or not Assigned(dbg.FOnPosition) then Exit;
+    previousPC := dbg.FPositionPC;
+    dbg.FPositionPC := PC;
+    try
+      dbg.FOnPosition(SourceId, AtomText(ctx, FileName), Line, Column, Kind = 1);
+    finally
+      dbg.FPositionPC := previousPC;
+    end;
+  except
+    // Delphi exceptions cannot unwind C stack frames.
   end;
 end;
 
@@ -188,6 +270,7 @@ begin
   FContext := AContext;
   FHandle := AContext.Handle;
   JS_SetBreakpointHandler(FHandle, @LineTrampoline);
+  JS_SetDebuggerHandlers(FHandle, @SourceTrampoline, @PositionTrampoline);
   JS_SetDebuggerMode(FHandle, 0);
 end;
 
@@ -207,6 +290,7 @@ begin
     FContext.SetDebuggerInterrupt(nil);
   JS_SetDebuggerMode(FHandle, 0);
   JS_SetBreakpointHandler(FHandle, nil);
+  JS_SetDebuggerHandlers(FHandle, nil, nil);
   FContext.Debugger := nil;
   FContext := nil;
   FHandle := nil;
@@ -354,9 +438,13 @@ begin
 end;
 
 function TQJSDebugger.StackTrace: TJSValue;
+var
+  pc: PByte;
 begin
   RequireContext;
-  Result := TJSValue.Wrap(js_debugger_build_backtrace(FHandle, FLastPC));
+  pc := FPositionPC;
+  if pc = nil then pc := FLastPC;
+  Result := TJSValue.Wrap(js_debugger_build_backtrace(FHandle, pc));
   if Result.IsException then
     FContext.CheckPending('debugger');
 end;
@@ -375,6 +463,45 @@ begin
   Result := TJSValue.Wrap(js_debugger_closure_variables(FHandle, StackIndex));
   if Result.IsException then
     FContext.CheckPending('debugger');
+end;
+
+function TQJSDebugger.Frame(StackIndex: Integer): TQJSFrame;
+var
+  fileName, functionName: UInt32;
+  isNative: Integer;
+begin
+  RequireContext;
+  if JS_DebuggerGetFrame(FHandle, StackIndex, Result.Id, Result.SourceId,
+    fileName, functionName, Result.Line, Result.Column, isNative) <> 0 then
+    raise EQuickJS.Create('The debugger frame is unavailable');
+  Result.FileName := AtomText(FHandle, fileName);
+  Result.Name := AtomText(FHandle, functionName);
+  Result.IsNative := isNative <> 0;
+end;
+
+function TQJSDebugger.EvaluateInFrame(StackIndex: Integer;
+  const Expression: string): TJSValue;
+var
+  text: UTF8String;
+  input: PAnsiChar;
+  raw, error, saved: JSValue;
+  depth: UInt32;
+  uncatchable: Integer;
+begin
+  RequireContext;
+  text := UTF8String(Expression);
+  input := PAnsiChar(text);
+  if input = nil then input := '';
+  if JS_DebuggerEvalInFrame(FHandle, StackIndex, input, Length(text), raw, error) <> 0 then
+  begin
+    depth := JS_DebuggerPushInspection(FHandle, saved, uncatchable);
+    try
+      FContext.RaiseScriptException(error, '<watch>');
+    finally
+      JS_DebuggerPopInspection(FHandle, depth, @saved, uncatchable);
+    end;
+  end;
+  Result := TJSValue.Wrap(raw);
 end;
 
 end.

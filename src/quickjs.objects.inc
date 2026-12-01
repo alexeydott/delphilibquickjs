@@ -7,9 +7,8 @@
 //
 // The default paths assume the layout of this repository: a project two
 // levels below the binding root (tests\smoke, tests\dunitx) and lib\ next
-// to src\.  When the binding is vendored into another tree with a different
-// layout, adjust the two lines for the target architecture - this file is
-// part of your copy of the binding.
+// to src\. For an external project, add the absolute lib\win32 or lib\win64
+// directory to the compiler's object search path (-O or DCC_ObjPath).
 //
 // Keep in sync with lib/ produced by scripts/build.py.
 
