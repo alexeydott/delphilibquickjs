@@ -30,7 +30,7 @@ the procedure that created the service has returned.
 ## jsx
 
 `preact` 10 + `htm` + `preact-render-to-string` (real npm packages, MIT) run
-inside QuickJS. A JSX-like tagged template is rendered to an HTML string and
+inside QuickJS. Both native JSX and an htm tagged template are exercised. The component tree is rendered to an HTML string and
 checked by the program.
 
 ## persistence

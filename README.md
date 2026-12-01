@@ -3,9 +3,11 @@
 DelphiLIBQuickJS embeds QuickJS in Win32 and Win64 applications. The Delphi API
 provides reference-counted interfaces for evaluating JavaScript, registering host
 functions, exposing Delphi objects through RTTI and debugging scripts. The engine
-is linked statically into the executable. This build uses the 2021-03-27 release
-with patches for JSX, host allocation and debugging. The pinned revision and
-patch origins are recorded in the [source manifest](vendor/PROVENANCE.json).
+is linked statically into the executable. The engine is based on Bellard QuickJS
+2026-06-04. The [QuickJS fork](https://github.com/alexeydott/quickjs/tree/delphi)
+carries the embedding and debugging extensions and the native JSX parser
+adapted from [quickjspp](https://github.com/c-smile/quickjspp).
+Each DelphiLIBQuickJS commit pins its exact engine revision in Git.
 
 ## Build
 
@@ -15,6 +17,7 @@ for both targets. From a fresh checkout, create the local Python environment and
 build the engine objects before compiling any Delphi project:
 
 ```powershell
+git submodule update --init --checkout -- vendor/quickjs
 python -m venv .venv
 .\.venv\Scripts\python.exe scripts/build.py             # Build both architectures
 .\.venv\Scripts\python.exe scripts/build.py -a win64 -v # Verbose Win64 build
@@ -25,6 +28,26 @@ The build writes `quickjs2.o` and `qjs_port.o` to `lib/win32` and `lib/win64`.
 The toolchain, flags and input hashes are recorded in
 `build/report/build-report.json`. Bash users can pass the same options to
 `scripts/build.sh`.
+
+### Reproducing and updating the engine
+
+Run `python scripts/sync_vendor.py --check` to verify the pinned revision and a
+clean engine tree. Running the script without arguments initializes or restores
+the pin. `--offline` uses locally available Git objects. Cloning the parent with
+`--recurse-submodules` also initializes the engine. Generated objects are local
+build products. Use the same MinGW-w64 GCC and binutils versions to compare bytes.
+
+To integrate a release, start the fork's `delphi` branch at the tested pin and
+merge the desired Bellard commit. Reconcile the embedding hooks with the new
+engine API. In the fork run `make -j4 CONFIG_JSX=y CONFIG_DEBUGGER=y all` and
+`make CONFIG_JSX=y CONFIG_DEBUGGER=y test` on Linux. In the parent run
+`python scripts/build.py --repro` and `python scripts/test.py --skip-build`.
+Push the tested engine commit first, then record it with `git add vendor/quickjs`
+and commit the gitlink in the parent.
+
+Bytecode is tied to the engine version and build options. Recompile stored scripts
+from their sources after an upgrade. For data that must survive engine changes,
+use a versioned interchange format.
 
 ## Use from Delphi
 
@@ -240,7 +263,7 @@ collected. The boundary checks cover rejected cross-runtime writes, empty
 serialization input, a configured heap limit and recovery after an error.
 
 In the same test process, a native runtime first uses an instrumented port
-allocator. It checks both ends of every allocation on size queries, reallocation
+allocator. It checks both ends of each host allocation on size queries, reallocation
 and release, and verifies that the runtime releases all its blocks. Independent
 controls check that the detector recognizes a changed byte on either side.
 This detects changes to guard bytes in the exercised workloads. It does not
@@ -271,11 +294,11 @@ instructions.
 | `src/QuickJS.pas`, `src/QuickJS.Types.pas` | Public interfaces, factory, callback types and exception diagnostics |
 | `src/QuickJS.Internal.*` | C ABI declarations, Delphi host, context, debugger and RTTI implementation |
 | `ports/qjs_port.c`, `ports/qjs_port.h` | Interface between the patched engine and the Delphi host |
-| `vendor/quickjs/`, `patches/` | Pinned engine sources and patches. `scripts/sync_vendor.py` reconstructs the vendor tree |
+| `vendor/quickjs/` | QuickJS Git submodule pinned by the parent commit |
 | `lib/win32/`, `lib/win64/` | Linkable engine and port objects for each architecture |
 | `build/` | Intermediate files, test executables and build reports |
 
-The engine builds as C99 with `JS_STRICT_NAN_BOXING` into `quickjs2.o`. The
+The C99 engine and its C ABI adapters are partially linked into `quickjs2.o`. The
 port object, `qjs_port.o`, supplies the allocation and assertion hooks, libc
 wrappers and the `QjsPortHost` callback table. The Delphi host uses
 `GetMem`/`FreeMem`, supplies time, time zone, logging and fatal-error handling,
@@ -284,8 +307,7 @@ Linking requires no additional CRT import libraries.
 
 The COFF objects support Windows Win32 and Win64. Match the object architecture
 to the Delphi target. All runtimes in a process use one port, and
-`IJSPlatform.Initialize` is idempotent. The build enables `CONFIG_BIGNUM`,
-`CONFIG_JSX` and `CONFIG_DEBUGGER`. The definitions are in `ENGINE_DEFS` in
-`scripts/build.py`. This engine version lacks JS `WeakRef` and
-`FinalizationRegistry`. The RTTI cache uses `JSClassDef.finalizer` to remove an
-entry when its wrapper is collected.
+`IJSPlatform.Initialize` is idempotent. The build enables native JSX and the
+line debugger. JavaScript has native BigInt, WeakRef and FinalizationRegistry.
+BigFloat, BigDecimal and Atomics are unavailable in the Windows embedding.
+The RTTI cache uses the native class finalizer to remove collected wrappers.

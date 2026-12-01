@@ -1,6 +1,4 @@
 * text=auto
-
-# The source manifest hashes the vendored bytes with LF line endings.
-vendor/quickjs/* text eol=lf
-patches/*.patch text eol=lf
 *.sh text eol=lf
+ports/*.c text eol=lf
+ports/*.h text eol=lf

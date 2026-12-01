@@ -1043,13 +1043,14 @@ procedure TQuickJSTests.Debugger_ReportsLinesStackAndLocals;
 var
   dbg: TQJSDebugger;
   v: TJSValue;
-  hits, depth, traceLen, localA: Integer;
+  hits, depth, traceLen, localA, lastReported: Integer;
   broke: Boolean;
 begin
   dbg := TQJSDebugger.Create(FCtx);
   try
     dbg.AddBreakpoint('dbg.js', 2);
     hits := 0;
+    lastReported := 0;
     depth := -1;
     traceLen := -1;
     localA := -1;
@@ -1061,6 +1062,7 @@ begin
         t, l, n, c: TJSValue;
       begin
         Inc(hits);
+        lastReported := Line;
         if (FileName = 'dbg.js') and (Line = 2) then
         begin
           broke := dbg.BreakpointHit;
@@ -1102,7 +1104,7 @@ begin
     Assert.IsTrue(traceLen >= 2, 'stack trace has frames');
     Assert.IsTrue(broke, 'the breakpoint matched the stop line');
     Assert.IsTrue(dbg.HitCount >= 2);
-    Assert.AreEqual(2, dbg.LastLine);
+    Assert.AreEqual(lastReported, dbg.LastLine, 'LastLine follows the last delivered event');
     Assert.IsTrue(dbg.LastPC <> nil, 'the program counter is reported');
     dbg.ClearBreakpoints;
     Assert.IsFalse(dbg.BreakpointHit, 'no breakpoints left after ClearBreakpoints');

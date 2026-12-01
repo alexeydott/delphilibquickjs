@@ -5,15 +5,10 @@
 ///   This unit is deliberately thin: types, constants and the {$L} link to
 ///   lib/&lt;arch&gt;/*.o. Applications use the managed interfaces declared in QuickJS.
 ///
-///   The engine is built with JS_STRICT_NAN_BOXING (see scripts/build.py), so
-///   JSValue is always a 64 bit value on both Win32 and Win64: no 128 bit
-///   struct is ever returned through the FFI, which is what makes the binding
-///   safe on Win32.
+///   On Win32 and Win64 the engine passes JSValue as an eight-byte scalar.
+///   The C bridge in ports/qjs_binding.c uses QuickJS header operations to
+///   inspect tags, construct values and manage native references.
 ///
-///   Functions that QuickJS declares as `static inline` in quickjs.h
-///   (JS_NewInt32, JS_NewBool, JS_NewFloat64, JS_DupValue, JS_IsException...)
-///   have no linkable symbol, so they are reimplemented here exactly as the
-///   header does it.
 /// </remarks>
 unit QuickJS.Internal.Api;
 
@@ -110,38 +105,38 @@ type
   PJSClassDef = ^JSClassDef;
 
 const
-  /// <summary>Strict NaN-boxing tag for an uninitialized binding.</summary>
-  JS_TAG_UNINITIALIZED   = 0;
-  /// <summary>Strict NaN-boxing tag for an inline signed integer.</summary>
-  JS_TAG_INT             = 1;
-  /// <summary>Strict NaN-boxing tag for a Boolean.</summary>
-  JS_TAG_BOOL            = 2;
-  /// <summary>Strict NaN-boxing tag for null.</summary>
-  JS_TAG_NULL            = 3;
-  /// <summary>Strict NaN-boxing tag for undefined.</summary>
-  JS_TAG_UNDEFINED       = 4;
-  /// <summary>Strict NaN-boxing tag for an internal catch target.</summary>
+  /// <summary>Native tag for an uninitialized binding.</summary>
+  JS_TAG_UNINITIALIZED   = 4;
+  /// <summary>Native tag for an inline signed integer.</summary>
+  JS_TAG_INT             = 0;
+  /// <summary>Native tag for a Boolean.</summary>
+  JS_TAG_BOOL            = 1;
+  /// <summary>Native tag for null.</summary>
+  JS_TAG_NULL            = 2;
+  /// <summary>Native tag for undefined.</summary>
+  JS_TAG_UNDEFINED       = 3;
+  /// <summary>Native tag for an internal catch target.</summary>
   JS_TAG_CATCH_OFFSET    = 5;
-  /// <summary>Strict NaN-boxing tag for the pending-exception sentinel.</summary>
+  /// <summary>Native tag for the pending-exception sentinel.</summary>
   JS_TAG_EXCEPTION       = 6;
-  /// <summary>Strict NaN-boxing tag for a floating-point Number.</summary>
-  JS_TAG_FLOAT64         = 7;
-  /// <summary>Strict NaN-boxing tag for an object.</summary>
-  JS_TAG_OBJECT          = 8;
-  /// <summary>Strict NaN-boxing tag for compiled function bytecode.</summary>
-  JS_TAG_FUNCTION_BYTECODE = 9;
-  /// <summary>Strict NaN-boxing tag for a compiled module.</summary>
-  JS_TAG_MODULE          = 10;
-  /// <summary>Strict NaN-boxing tag for a string.</summary>
-  JS_TAG_STRING          = 11;
-  /// <summary>Strict NaN-boxing tag for a symbol.</summary>
-  JS_TAG_SYMBOL          = 12;
-  /// <summary>Strict NaN-boxing tag for a BigFloat.</summary>
-  JS_TAG_BIG_FLOAT       = 13;
-  /// <summary>Strict NaN-boxing tag for a BigInt.</summary>
-  JS_TAG_BIG_INT         = 14;
-  /// <summary>Strict NaN-boxing tag for a BigDecimal.</summary>
-  JS_TAG_BIG_DECIMAL     = 15;
+  /// <summary>Native tag for a floating-point Number.</summary>
+  JS_TAG_FLOAT64         = 8;
+  /// <summary>Native tag for an object.</summary>
+  JS_TAG_OBJECT          = -1;
+  /// <summary>Native tag for compiled function bytecode.</summary>
+  JS_TAG_FUNCTION_BYTECODE = -2;
+  /// <summary>Native tag for a compiled module.</summary>
+  JS_TAG_MODULE          = -3;
+  /// <summary>Native tag for a string.</summary>
+  JS_TAG_STRING          = -5;
+  /// <summary>Native tag for a symbol.</summary>
+  JS_TAG_SYMBOL          = -6;
+  /// <summary>Native tag for a short inline BigInt.</summary>
+  JS_TAG_SHORT_BIG_INT   = 7;
+  /// <summary>Native tag for a BigInt.</summary>
+  JS_TAG_BIG_INT         = -7;
+  /// <summary>Native tag for a string rope.</summary>
+  JS_TAG_STRING_ROPE     = -4;
 
   /// <summary>Evaluate top-level script code in the global environment.</summary>
   JS_EVAL_TYPE_GLOBAL   = 0;
@@ -214,29 +209,29 @@ const
 {$IFEND}
 
 /// <summary>tag of a JSValue, normalised like JS_VALUE_GET_TAG</summary>
-function qjs_tag(v: JSValue): Integer; inline;
+function qjs_tag(v: JSValue): Integer; cdecl; external name JS_SYM_PREFIX + 'qjs_tag';
 /// <summary>pointer stored in a JSValue (JS_VALUE_GET_PTR)</summary>
-function qjs_ptr(v: JSValue): Pointer; inline;
+function qjs_ptr(v: JSValue): Pointer; cdecl; external name JS_SYM_PREFIX + 'qjs_ptr';
 /// <summary>true when the value carries a reference count</summary>
-function qjs_has_refcount(v: JSValue): Boolean; inline;
+function qjs_has_refcount(v: JSValue): LongBool; cdecl; external name JS_SYM_PREFIX + 'qjs_has_refcount';
 /// <summary>true when the tag is JS_TAG_EXCEPTION</summary>
-function qjs_is_exception(v: JSValue): Boolean; inline;
+function qjs_is_exception(v: JSValue): LongBool; cdecl; external name JS_SYM_PREFIX + 'qjs_is_exception';
 /// <summary>JS_MKVAL: builds a value from a tag and a 32 bit payload</summary>
-function qjs_mkval(tag: Integer; value: UInt32): JSValue; inline;
+function qjs_mkval(tag: Integer; value: UInt32): JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_mkval';
 /// <summary>JS_NewInt32 replacement (static inline in quickjs.h)</summary>
-function qjs_new_int32(value: Integer): JSValue; inline;
+function qjs_new_int32(value: Integer): JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_new_int32';
 /// <summary>JS_NewBool replacement</summary>
-function qjs_new_bool(value: Boolean): JSValue; inline;
+function qjs_new_bool(value: LongBool): JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_new_bool';
 /// <summary>JS_NewFloat64 replacement, including NaN/Infinity normalisation</summary>
-function qjs_new_float64(value: Double): JSValue; inline;
+function qjs_new_float64(value: Double): JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_new_float64';
 /// <summary>JS_VALUE_GET_FLOAT64 replacement</summary>
-function qjs_get_float64(v: JSValue): Double; inline;
+function qjs_get_float64(v: JSValue): Double; cdecl; external name JS_SYM_PREFIX + 'qjs_get_float64';
 /// <summary>JS_DupValue replacement (no linkable symbol in the engine)</summary>
-function qjs_dup_value(ctx: PJSContext; v: JSValue): JSValue;
+function qjs_dup_value(ctx: PJSContext; v: JSValue): JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_dup_value';
 /// <summary>the undefined value</summary>
-function qjs_undefined: JSValue; inline;
+function qjs_undefined: JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_undefined';
 /// <summary>the null value</summary>
-function qjs_null: JSValue; inline;
+function qjs_null: JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_null';
 
 // ---------------------------------------------------------------------------
 // engine entry points used by this binding
@@ -289,20 +284,8 @@ function JS_ToCStringLen2(ctx: PJSContext; plen: PNativeUInt; val: JSValue;
   cesu8: JS_BOOL): PAnsiChar; cdecl; external name JS_SYM_PREFIX + 'JS_ToCStringLen2';
 /// <summary>Releases a string buffer obtained from QuickJS string or atom conversion.</summary>
 procedure JS_FreeCString(ctx: PJSContext; ptr: PAnsiChar); cdecl; external name JS_SYM_PREFIX + 'JS_FreeCString';
-/// <summary>Native slow path used after the final reference decrement. Use qjs_free_value for ordinary owned references.</summary>
-procedure __JS_FreeValue(ctx: PJSContext; v: JSValue); cdecl; external name JS_SYM_PREFIX + '__JS_FreeValue';
-
-type
-  /// <summary>header of every ref-counted JSValue payload</summary>
-  PJSRefCountHeader = ^TJSRefCountHeader;
-  /// <summary>Prefix of native reference-counted values in the selected engine ABI.</summary>
-  TJSRefCountHeader = record
-    /// <summary>Current native reference count of the payload.</summary>
-    ref_count: Integer;
-  end;
-
-/// <summary>JS_FreeValue is `static inline` in quickjs.h, reimplemented here</summary>
-procedure qjs_free_value(ctx: PJSContext; v: JSValue); inline;
+/// <summary>Releases one owned native value using the engine reference-counting API.</summary>
+procedure qjs_free_value(ctx: PJSContext; v: JSValue); cdecl; external name JS_SYM_PREFIX + 'qjs_free_value';
 
 // --- host port ABI (ports/qjs_port.h), the object is linked above -----------
 /// <summary>installs the host callbacks; 0 on success, -1 on a bad table</summary>
@@ -348,9 +331,9 @@ function JS_NewArray(ctx: PJSContext): JSValue; cdecl; external name JS_SYM_PREF
 /// <summary>Copies len bytes of UTF-8 text into an owned JavaScript string, preserving embedded nulls.</summary>
 function JS_NewStringLen(ctx: PJSContext; str: PAnsiChar; len: NativeUInt): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_NewStringLen';
 /// <summary>Copies a null-terminated UTF-8 string into an owned JavaScript string.</summary>
-function JS_NewString(ctx: PJSContext; str: PAnsiChar): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_NewString';
-/// <summary>JS_NewInt64 is `static inline` in quickjs.h, reimplemented here</summary>
-function qjs_new_int64(ctx: PJSContext; value: Int64): JSValue; inline;
+function JS_NewString(ctx: PJSContext; str: PAnsiChar): JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_new_string';
+/// <summary>Constructs a native JavaScript Number from a signed 64-bit integer.</summary>
+function qjs_new_int64(ctx: PJSContext; value: Int64): JSValue; cdecl; external name JS_SYM_PREFIX + 'qjs_new_int64';
 /// <summary>Creates a JavaScript BigInt from the complete unsigned 64-bit value.</summary>
 function JS_NewBigUint64(ctx: PJSContext; value: UInt64): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_NewBigUint64';
 /// <summary>Creates a JavaScript BigInt from the signed 64-bit value.</summary>
@@ -409,7 +392,7 @@ function JS_ResolveModule(ctx: PJSContext; obj: JSValue): Integer; cdecl; extern
 /// <summary>Returns an owned reference to the module's import.meta object.</summary>
 function JS_GetImportMeta(ctx: PJSContext; module_obj: PJSModuleDef): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_GetImportMeta';
 /// <summary>Initializes the compiled module's import.meta URL and main flag.</summary>
-function js_module_set_import_meta(ctx: PJSContext; func_val: JSValue; use_realpath, is_main: Integer): Integer; cdecl; external name JS_SYM_PREFIX + 'js_module_set_import_meta';
+function qjs_set_import_meta(ctx: PJSContext; func_val: JSValue; is_main: Integer): Integer; cdecl; external name JS_SYM_PREFIX + 'qjs_set_import_meta';
 /// <summary>Checks source text for module syntax using the engine's module detection heuristic.</summary>
 function JS_DetectModule(input: PAnsiChar; input_len: NativeUInt): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_DetectModule';
 /// <summary>Borrows the runtime handle associated with ctx.</summary>
@@ -433,7 +416,7 @@ function JS_GetPropertyInternal(ctx: PJSContext; obj: JSValue; atom: UInt32;
   receiver: JSValue; throw_ref_error: JS_BOOL): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_GetPropertyInternal';
 /// <summary>Assigns the atom-named property using the supplied flags and consumes value.</summary>
 function JS_SetPropertyInternal(ctx: PJSContext; obj: JSValue; atom: UInt32;
-  value: JSValue; flags: Integer): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_SetPropertyInternal';
+  value, receiver: JSValue; flags: Integer): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_SetPropertyInternal';
 /// <summary>Interns len bytes of UTF-8 and returns an owned atom, or zero on failure.</summary>
 function JS_NewAtomLen(ctx: PJSContext; name: PAnsiChar; len: NativeUInt): UInt32; cdecl; external name JS_SYM_PREFIX + 'JS_NewAtomLen';
 /// <summary>Interns a null-terminated UTF-8 name and returns an owned atom, or zero on failure.</summary>
@@ -452,7 +435,7 @@ procedure JS_SetDebuggerMode(ctx: PJSContext; onoff: JS_BOOL); cdecl; external n
 /// <summary>Installs or clears the native line callback for a context.</summary>
 procedure JS_SetBreakpointHandler(ctx: PJSContext; handler: TJSDebuggerLineEvent); cdecl; external name JS_SYM_PREFIX + 'JS_SetBreakpointHandler';
 /// <summary>Converts an atom to a string buffer released with JS_FreeCString.</summary>
-function JS_AtomToCString(ctx: PJSContext; atom: UInt32): PAnsiChar; cdecl; external name JS_SYM_PREFIX + 'JS_AtomToCString';
+function JS_AtomToCString(ctx: PJSContext; atom: UInt32): PAnsiChar; cdecl; external name JS_SYM_PREFIX + 'qjs_atom_to_cstring';
 /// <summary>Returns the number of frames in the current native JS call stack.</summary>
 function js_debugger_stack_depth(ctx: PJSContext): UInt32; cdecl; external name JS_SYM_PREFIX + 'js_debugger_stack_depth';
 /// <summary>Builds an owned array of stack frames using the current program counter.</summary>
@@ -479,124 +462,5 @@ function JS_GetTypedArrayBuffer(ctx: PJSContext; obj: JSValue; pbyte_offset,
   pbyte_length, pbytes_per_element: PNativeUInt): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_GetTypedArrayBuffer';
 
 implementation
-
-function qjs_tag(v: JSValue): Integer;
-begin
-  if v > $FFFFFFFFFFFFF then
-    Result := JS_TAG_FLOAT64
-  else
-    Result := Integer(v shr 48);
-end;
-
-function qjs_ptr(v: JSValue): Pointer;
-begin
-  {$IFDEF WIN64}
-  Result := Pointer(NativeUInt(v) and $0000FFFFFFFFFFFF);
-  {$ELSE}
-  Result := Pointer(NativeUInt(v));
-  {$ENDIF}
-end;
-
-function qjs_has_refcount(v: JSValue): Boolean;
-begin
-  Result := (qjs_tag(v) and $FFF8) = 8;
-end;
-
-function qjs_is_exception(v: JSValue): Boolean;
-begin
-  Result := v = (UInt64(JS_TAG_EXCEPTION) shl 48);
-end;
-
-function qjs_mkval(tag: Integer; value: UInt32): JSValue;
-begin
-  Result := (UInt64(tag and $F) shl 48) or value;
-end;
-
-function qjs_new_int32(value: Integer): JSValue;
-begin
-  Result := qjs_mkval(JS_TAG_INT, UInt32(value));
-end;
-
-function qjs_new_bool(value: Boolean): JSValue;
-begin
-  Result := qjs_mkval(JS_TAG_BOOL, Ord(value));
-end;
-
-function qjs_new_float64(value: Double): JSValue;
-var
-  bits: UInt64 absolute value;
-begin
-  if (bits and $7FF0000000000000) = $7FF0000000000000 then
-  begin
-    if (bits and $000FFFFFFFFFFFFF) <> 0 then
-      Result := qjs_mkval(JS_TAG_FLOAT64, 0)          // JS_NAN
-    else if (bits shr 63) <> 0 then
-      Result := qjs_mkval(JS_TAG_FLOAT64, 1)          // -Infinity
-    else
-      Result := qjs_mkval(JS_TAG_FLOAT64, 2);         // +Infinity
-  end
-  else
-    Result := not bits;
-end;
-
-function qjs_new_int64(ctx: PJSContext; value: Int64): JSValue;
-begin
-  if (value >= Low(Integer)) and (value <= High(Integer)) then
-    Result := qjs_mkval(JS_TAG_INT, UInt32(Integer(value)))
-  else
-    Result := qjs_new_float64(value);
-end;
-
-function qjs_get_float64(v: JSValue): Double;
-var
-  bits: UInt64;
-begin
-  if v > $FFFFFFFFFFFFF then
-  begin
-    bits := not v;
-  end
-  else if v = qjs_mkval(JS_TAG_FLOAT64, 0) then
-    bits := $7FF8000000000000
-  else if v = qjs_mkval(JS_TAG_FLOAT64, 2) then
-    bits := $7FF0000000000000
-  else
-    bits := $FFF0000000000000;
-  Result := PDouble(@bits)^;
-end;
-
-function qjs_dup_value(ctx: PJSContext; v: JSValue): JSValue;
-var
-  header: PInteger;
-begin
-  if qjs_has_refcount(v) then
-  begin
-    header := PInteger(qjs_ptr(v));
-    Inc(header^);
-  end;
-  Result := v;
-end;
-
-procedure qjs_free_value(ctx: PJSContext; v: JSValue);
-var
-  header: PInteger;
-begin
-  if qjs_has_refcount(v) then
-  begin
-    header := PInteger(qjs_ptr(v));
-    Dec(header^);
-    if header^ <= 0 then
-      __JS_FreeValue(ctx, v);
-  end;
-end;
-
-function qjs_undefined: JSValue;
-begin
-  Result := qjs_mkval(JS_TAG_UNDEFINED, 0);
-end;
-
-function qjs_null: JSValue;
-begin
-  Result := qjs_mkval(JS_TAG_NULL, 0);
-end;
 
 end.

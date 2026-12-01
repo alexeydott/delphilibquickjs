@@ -12,6 +12,8 @@ type
     [TearDown] procedure CheckRuntimeOwnership;
     [Test] procedure EveryFactoryProductHasStableIUnknown;
     [Test] procedure ValuesRetainContextAndRuntime;
+    [Test] procedure NativeJsxUsesGlobalFactoryAndLocalComponent;
+    [Test] procedure NativeValuesSurviveCallbackRoundTrip;
     [Test] procedure ArgumentsCanBeReturnedAndRetained;
     [Test] procedure ContextsShareValuesOnlyOnTheSameHeap;
     [Test] procedure SiblingCallPreservesHostExceptionWhenOwnerIsReleased;
@@ -145,6 +147,34 @@ begin
   Assert.AreEqual('after release', value.AsString);
   value := nil;
   Assert.AreEqual(1, finalized);
+end;
+
+procedure TQuickJSInterfaceTests.NativeJsxUsesGlobalFactoryAndLocalComponent;
+var
+  ctx: IJSContext;
+begin
+  ctx := QuickJSFactory.NewContext;
+  ctx.Eval('globalThis.JSX = (tag, attrs, children) => [tag, attrs, children]');
+  Assert.AreEqual('["component",{"data-id":"v"},[["kid",{},[]],7," hello"]]',
+    ctx.Eval('JSON.stringify((function(JSX) { const Box = "component";' +
+      ' return <Box data-id="v"><kid/>{7} hello</Box> })(null))').AsString);
+  Assert.WillRaise(procedure begin ctx.Eval('<a></b>'); end, EQuickJSScript);
+  Assert.AreEqual(42, ctx.Eval('40 + 2').AsInteger);
+end;
+
+procedure TQuickJSInterfaceTests.NativeValuesSurviveCallbackRoundTrip;
+var
+  ctx: IJSContext;
+begin
+  ctx := QuickJSFactory.NewContext;
+  ctx.RegisterFunction('echo', function(const Host: IJSContext; const This: IJSValue;
+    const Args: array of IJSValue): IJSValue
+    begin Result := Args[0]; end, 1);
+  Assert.IsTrue(ctx.Eval('Object.is(echo(0), 0) && Object.is(echo(-0), -0)').AsBoolean);
+  Assert.IsTrue(ctx.Eval('echo(7n)').Kind = jvBigInt);
+  Assert.IsTrue(ctx.Eval('echo(1n << 80n)').Kind = jvBigInt);
+  Assert.IsTrue(ctx.Eval('echo("a".repeat(60) + "b".repeat(60))').Kind = jvString);
+  Assert.AreEqual('3,2,1', ctx.Eval('[1,2,3].toReversed().join(",")').AsString);
 end;
 
 procedure TQuickJSInterfaceTests.ArgumentsCanBeReturnedAndRetained;

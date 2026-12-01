@@ -2,11 +2,11 @@
  * qjs_port.c - platform layer that lets the statically compiled QuickJS
  * objects link into a Delphi executable without any C import library.
  *
- * The vendored QuickJS amalgamation is compiled as one COFF object; the
+ * The QuickJS translation units are linked into one COFF object; the
  * only external symbols it may still reference are the ones defined here:
  *
  *   pas_malloc / pas_free / pas_realloc / pas_malloc_usable_size
- *        - the hooks the c-smile/quickjspp fork already expects; they are
+ *        - the hooks the QuickJS build expects; they are
  *          forwarded to the host allocator (the Delphi memory manager by
  *          default), so JS objects live in the same heap as Delphi objects.
  *   pas_assertfailed
@@ -30,12 +30,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "qjs_port.h"
+#include "quickjs.h"
 
-/* opaque engine type: the port must not depend on the engine headers */
-struct JSContext;
-
+void qjs_port_exit(int code);
 
 /* ------------------------------------------------------------------ */
 /* host table                                                          */
@@ -65,7 +65,7 @@ const char *qjs_port_last_error(void)
 
 const char *qjs_port_version(void)
 {
-    return "qjs_port 1.0 (Delphi static binding for c-smile/quickjspp 2021-03-27)";
+    return "qjs_port 1.0 (Delphi static binding for QuickJS " CONFIG_VERSION ")";
 }
 
 int qjs_port_init(const QjsPortHost *host)
@@ -562,10 +562,12 @@ int qjs_port_gettimeofday(struct timeval *tv, void *tz)
     if (qjs_host_ready && qjs_host.now_us)
         us = qjs_host.now_us(qjs_host.opaque);
     if (tv) {
-        /* struct timeval layout is identical on Win32/Win64: 2 longs  */
-        int32_t *fields = (int32_t *)tv;
-        fields[0] = (int32_t)(us / 1000000);
-        fields[1] = (int32_t)(us % 1000000);
+        tv->tv_sec = (long)(us / 1000000);
+        tv->tv_usec = (long)(us % 1000000);
+        if (tv->tv_usec < 0) {
+            --tv->tv_sec;
+            tv->tv_usec += 1000000;
+        }
     }
     return 0;
 }

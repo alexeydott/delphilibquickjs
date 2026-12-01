@@ -4,7 +4,6 @@
  *
  * Its single job is to make the C sources call *our* libc entry points
  * instead of the ones that would require an import library at link time.
- * The vendored sources themselves are never modified.
  *
  * License: MIT
  */
@@ -25,6 +24,20 @@
 #include <time.h>
 #include <sys/types.h>
 
+#include <malloc.h>
+#include <sys/time.h>
+
+void *pas_malloc(size_t size);
+void *pas_realloc(void *ptr, size_t size);
+void pas_free(void *ptr);
+size_t pas_malloc_usable_size(void *ptr);
+static inline int qjs_port_abs(int n) { return n < 0 ? -n : n; }
+#define abs qjs_port_abs
+#define malloc pas_malloc
+#define realloc pas_realloc
+#define free pas_free
+#define _msize pas_malloc_usable_size
+#define QJS_HOST_TIMEZONE qjs_port_timezone_minutes
 /* ---- formatted output ---------------------------------------------- */
 #undef printf
 #undef fprintf
@@ -70,6 +83,7 @@ void   qjs_port_abort(void);
 #define strtof qjs_port_strtof
 #define atoi   qjs_port_atoi
 #define exit   qjs_port_exit
+#define abort  qjs_port_abort
 
 /* ---- libm renaming -------------------------------------------------- */
 /* Delphi's RTL exports Trunc/Round/Sqrt/Sin/Cos/Exp/...; a COFF object that

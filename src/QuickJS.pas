@@ -367,9 +367,9 @@ const
   jvObject = QuickJS.Types.jvObject;
   /// <summary>An arbitrary-precision JavaScript integer.</summary>
   jvBigInt = QuickJS.Types.jvBigInt;
-  /// <summary>A floating-point value from the QuickJS BigFloat extension.</summary>
+  /// <summary>Reserved kind for the historical BigFloat extension.</summary>
   jvBigFloat = QuickJS.Types.jvBigFloat;
-  /// <summary>A decimal value from the QuickJS BigDecimal extension.</summary>
+  /// <summary>Reserved kind for the historical BigDecimal extension.</summary>
   jvBigDecimal = QuickJS.Types.jvBigDecimal;
   /// <summary>The native exception sentinel for a pending engine error.</summary>
   jvException = QuickJS.Types.jvException;

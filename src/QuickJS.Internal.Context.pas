@@ -56,6 +56,8 @@ type
   TJSValue = record
   private
     FRaw: JSValue;
+    FAssigned: Boolean;
+    procedure SetRaw(Value: JSValue);
     function GetIsUndefined: Boolean;
   public
     /// <summary>an undefined value</summary>
@@ -72,14 +74,14 @@ type
     class function Wrap(Raw: JSValue): TJSValue; static;
 
     /// <summary>raw engine value, ready for direct engine API calls</summary>
-    property Raw: JSValue read FRaw write FRaw;
+    property Raw: JSValue read FRaw write SetRaw;
     /// <summary>true for the undefined value</summary>
     property IsUndefined: Boolean read GetIsUndefined;
     /// <summary>true for null</summary>
     function IsNull: Boolean;
     /// <summary>true for a boolean</summary>
     function IsBoolean: Boolean;
-    /// <summary>True for Number and the enabled BigInt, BigFloat and BigDecimal kinds.</summary>
+    /// <summary>True for Number and BigInt, including compact integer representations.</summary>
     function IsNumber: Boolean;
     /// <summary>true for a string</summary>
     function IsString: Boolean;
@@ -356,34 +358,40 @@ end;
   TJSValue
   --------------------------------------------------------------------------- }
 
+procedure TJSValue.SetRaw(Value: JSValue);
+begin
+  FRaw := Value;
+  FAssigned := True;
+end;
+
 class function TJSValue.Wrap(Raw: JSValue): TJSValue;
 begin
-  Result.FRaw := Raw;
+  Result.Raw := Raw;
 end;
 
 class function TJSValue.Undefined: TJSValue;
 begin
-  Result.FRaw := qjs_undefined;
+  Result.Raw := qjs_undefined;
 end;
 
 class function TJSValue.Null: TJSValue;
 begin
-  Result.FRaw := qjs_null;
+  Result.Raw := qjs_null;
 end;
 
 class function TJSValue.FromInteger(Value: Int64): TJSValue;
 begin
-  Result.FRaw := qjs_new_int64(nil, Value);
+  Result.Raw := qjs_new_int64(nil, Value);
 end;
 
 class function TJSValue.FromBoolean(Value: Boolean): TJSValue;
 begin
-  Result.FRaw := qjs_new_bool(Value);
+  Result.Raw := qjs_new_bool(Value);
 end;
 
 class function TJSValue.FromDouble(Value: Double): TJSValue;
 begin
-  Result.FRaw := qjs_new_float64(Value);
+  Result.Raw := qjs_new_float64(Value);
 end;
 
 function TJSValue.GetIsUndefined: Boolean;
@@ -403,13 +411,16 @@ end;
 
 function TJSValue.IsNumber: Boolean;
 begin
-  Result := qjs_tag(FRaw) in [JS_TAG_INT, JS_TAG_FLOAT64, JS_TAG_BIG_INT,
-    JS_TAG_BIG_FLOAT, JS_TAG_BIG_DECIMAL];
+  case qjs_tag(FRaw) of
+    JS_TAG_INT, JS_TAG_FLOAT64, JS_TAG_BIG_INT, JS_TAG_SHORT_BIG_INT: Result := True;
+  else
+    Result := False;
+  end;
 end;
 
 function TJSValue.IsString: Boolean;
 begin
-  Result := qjs_tag(FRaw) = JS_TAG_STRING;
+  Result := Kind = jvString;
 end;
 
 function TJSValue.IsObject: Boolean;
@@ -429,12 +440,10 @@ begin
     JS_TAG_NULL: Result := jvNull;
     JS_TAG_BOOL: Result := jvBoolean;
     JS_TAG_INT, JS_TAG_FLOAT64: Result := jvNumber;
-    JS_TAG_STRING: Result := jvString;
+    JS_TAG_STRING, JS_TAG_STRING_ROPE: Result := jvString;
     JS_TAG_SYMBOL: Result := jvSymbol;
     JS_TAG_OBJECT: Result := jvObject;
-    JS_TAG_BIG_INT: Result := jvBigInt;
-    JS_TAG_BIG_FLOAT: Result := jvBigFloat;
-    JS_TAG_BIG_DECIMAL: Result := jvBigDecimal;
+    JS_TAG_BIG_INT, JS_TAG_SHORT_BIG_INT: Result := jvBigInt;
     JS_TAG_EXCEPTION: Result := jvException;
   else
     Result := jvInternal;
@@ -446,11 +455,12 @@ begin
   if (FRaw <> 0) and (ctx <> nil) then
     qjs_free_value(ctx.Handle, FRaw);
   FRaw := 0;
+  FAssigned := False;
 end;
 
 function TJSValue.Clone(ctx: TJSContext): TJSValue;
 begin
-  Result.FRaw := qjs_dup_value(ctx.Handle, FRaw);
+  Result.Raw := qjs_dup_value(ctx.Handle, FRaw);
 end;
 
 function TryValueText(ctx: PJSContext; value: JSValue; out Text: string): Boolean;
@@ -473,7 +483,7 @@ end;
 function TJSValue.AsString(ctx: TJSContext): string;
 begin
   Result := '';
-  if (ctx <> nil) and (FRaw <> 0) then
+  if (ctx <> nil) and FAssigned then
     if not TryValueText(ctx.Handle, FRaw, Result) then
       ctx.CheckPending;
 end;
@@ -554,8 +564,8 @@ begin
     for i := 0 to argc - 1 do
       args[i] := ArgAt(argv, i);
     r := cb(TJSValue.Wrap(this_val), args);
-    if r.Raw = 0 then
-      Result := qjs_undefined // a default TJSValue: engine must never see tag 0
+    if not r.FAssigned then
+      Result := qjs_undefined
     else
       Result := r.Raw;
   except
@@ -619,7 +629,7 @@ begin
     if qjs_is_exception(moduleValue) then
       Exit;
     try
-      if js_module_set_import_meta(ctx, moduleValue, 1, 0) >= 0 then
+      if qjs_set_import_meta(ctx, moduleValue, 0) >= 0 then
         Result := qjs_ptr(moduleValue);
     finally
       qjs_free_value(ctx, moduleValue);
@@ -1268,7 +1278,7 @@ begin
   glob := JS_GetGlobalObject(FHandle);
   try
     if JS_SetPropertyInternal(FHandle, glob, atom, qjs_dup_value(FHandle, Value.Raw),
-      JS_PROP_THROW) < 0 then CheckPending;
+      glob, JS_PROP_THROW) < 0 then CheckPending;
   finally
     qjs_free_value(FHandle, glob);
     JS_FreeAtom(FHandle, atom);
@@ -1405,7 +1415,7 @@ begin
   try
     fn := CreateFunction(Callback, ArgCount, Owner);
     // The engine consumes fn on success and on failure.
-    if JS_SetPropertyInternal(FHandle, Parent.Raw, atom, fn.Raw, JS_PROP_THROW) < 0 then
+    if JS_SetPropertyInternal(FHandle, Parent.Raw, atom, fn.Raw, Parent.Raw, JS_PROP_THROW) < 0 then
       CheckPending(Name);
   finally
     JS_FreeAtom(FHandle, atom);

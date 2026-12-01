@@ -58,6 +58,11 @@ begin
   html := EvalText(RenderScript);
 
   Writeln(html);
+  // The native parser passes a tag, an attribute object and a child array.
+  ctx.Eval('globalThis.JSX = (tag, attrs, kids) => preact.h(tag, attrs, ...kids)');
+  if EvalText('preactRenderToString.render(<p data-id="7">native JSX</p>)') <>
+    '<p data-id="7">native JSX</p>' then
+    raise Exception.Create('Native JSX rendering failed');
   if html = '<div class="app"><h1>QuickJS + JSX</h1><ul><li>item 1</li>' +
     '<li>item 2</li><li>item 3</li></ul></div>' then
     Writeln('jsx example finished')

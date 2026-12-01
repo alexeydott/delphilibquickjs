@@ -1,7 +1,0 @@
-{
-  "repo": "https://github.com/bellard/quickjs.git",
-  "commit": "b5e62895c619d4ffc75c9d822c8d85f1ece77e5b",
-  "commit_date": "2021-03-27",
-  "why": "snapshot the c-smile/quickjspp fork is based on",
-  "fork_distribution": "https://github.com/synopse/mORMot2/tree/2.4/res/static/libquickjs"
-}
