@@ -107,6 +107,28 @@ begin
   if GuardsIntact(P, 1) then FailGuard('missed right control');
 end;
 
+procedure CheckByteSubview(Ctx: PJSContext; Size: Integer; Seed: UInt32);
+var
+  source: UTF8String;
+  view: JSValue;
+  data: PByte;
+  count: NativeUInt;
+  offset, i: Integer;
+begin
+  offset := Integer(Seed mod UInt32(Size + 1));
+  source := UTF8String(Format('Uint8Array.from({length:%d},(_,i)=>i & 255).subarray(%d)', [Size, offset]));
+  view := JS_Eval(Ctx, PAnsiChar(source), Length(source), 'subview.js', JS_EVAL_TYPE_GLOBAL);
+  try
+    if qjs_is_exception(view) or (qjs_byte_span(Ctx, view, data, count) < 0) then
+      raise Exception.Create('Could not acquire a Uint8Array span');
+    if count <> NativeUInt(Size - offset) then raise Exception.Create('Incorrect guarded span length');
+    for i := 0 to Integer(count) - 1 do
+      if data[i] <> Byte((offset + i) and 255) then raise Exception.Create('Incorrect guarded span byte');
+  finally
+    qjs_free_value(Ctx, view);
+  end;
+end;
+
 procedure Exercise(Ctx: PJSContext; Seed: UInt32; Cases: Integer);
 var
   I, N, Actual: Integer;
@@ -117,6 +139,7 @@ begin
   begin
     Seed := UInt32((UInt64(1664525) * Seed + 1013904223) and $FFFFFFFF);
     N := 1 + Integer((Seed shr 12) mod 513);
+    CheckByteSubview(Ctx, N, Seed);
     Source := UTF8String(Format('(() => {let a=[], b=new Uint16Array(%d);' +
       'for(let i=0;i<b.length;i++){b[i]=i; a.push(b[i])} return a.pop()})()', [N]));
     Value := JS_Eval(Ctx, PAnsiChar(Source), Length(Source), 'buffers.js', JS_EVAL_TYPE_GLOBAL);

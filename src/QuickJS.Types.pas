@@ -82,6 +82,16 @@ type
   /// <summary>Supplies ES module source for ModuleName. Set Source and return True on success.</summary>
   TJSModuleLoader = reference to function(const ModuleName: string;
     out Source: string): Boolean;
+  /// <summary>The format requested by an ES module import.</summary>
+  TJSModuleKind = (
+    /// <summary>ECMAScript source requested without an import type.</summary>
+    mkJavaScript,
+    /// <summary>A strict JSON document requested with type "json".</summary>
+    mkJson
+  );
+  /// <summary>Supplies source for a matching module name and format. Return False to refuse the request.</summary>
+  TJSResourceLoader = reference to function(const ModuleName: string; Kind: TJSModuleKind;
+    out Source: string): Boolean;
   /// <summary>Polled during execution. Return True to interrupt the active run.</summary>
   TJSInterruptEvent = reference to function: Boolean;
   /// <summary>Called during context teardown, before the native context is freed. Avoid retaining the owning context.</summary>

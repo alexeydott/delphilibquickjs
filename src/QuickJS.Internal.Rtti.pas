@@ -376,7 +376,7 @@ var
   min, max, number: Int64;
   u: UInt64;
   d: Double;
-  text: string;
+  converted: Integer;
   unsigned64: Boolean;
 begin
   if AType.TypeKind = tkInt64 then
@@ -397,15 +397,11 @@ begin
   unsigned64 := (AType.TypeKind = tkInt64) and (min > max);
   if Value.Kind = jvBigInt then
   begin
-    text := Value.AsString(Ctx);
-    if unsigned64 then
-    begin
-      if not TryStrToUInt64(text, u) or (text[1] = '-') then
-        raise EQuickJS.CreateFmt('Integer outside the range of %s', [AType.Name]);
-      number := Int64(u);
-    end
-    else if not TryStrToInt64(text, number) then
+    converted := qjs_try_bigint64(Ctx.Handle, Value.Raw, Ord(unsigned64), u);
+    if converted < 0 then Ctx.CheckPending;
+    if converted = 0 then
       raise EQuickJS.CreateFmt('Integer outside the range of %s', [AType.Name]);
+    number := Int64(u);
   end
   else
   begin

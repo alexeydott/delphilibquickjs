@@ -58,6 +58,10 @@ var
   model: IModel;
 begin
   ctx := QuickJSFactory.NewContext;
+  (ctx as IJSRejectionEvents).TrackRejections(2);
+  ctx.Eval('const p=Promise.reject(new Uint8Array(64)); p.catch(()=>{})');
+  // Leave the queued Promise references for context teardown on each worker.
+  ctx.Runtime.RunJobs;
   DeliveryCycle(ctx);
   dbg := QuickJSFactory.NewDebugger(ctx);
   dbg.Enable;

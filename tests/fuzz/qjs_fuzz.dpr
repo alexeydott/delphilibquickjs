@@ -77,6 +77,28 @@ begin
   Ctx.Eval('delete globalThis[key]');
 end;
 
+procedure CheckTypedPayload(const Ctx: IJSContext; var State: UInt32);
+var
+  bytes, slice: TBytes;
+  offset, count, i: Integer;
+  value: UInt64;
+  id: IJSValue;
+begin
+  SetLength(bytes, Next(State, 129));
+  for i := 0 to High(bytes) do bytes[i] := Next(State, 256);
+  offset := Next(State, Length(bytes) + 1);
+  count := Next(State, Length(bytes) - offset + 1);
+  Ctx.SetGlobalProperty('payload', (Ctx as IJSBinary).NewUint8Array(bytes));
+  slice := (Ctx as IJSBinary).CopyBytes(Ctx.Eval(Format('payload.subarray(%d,%d)', [offset, offset + count])));
+  Check(Length(slice) = count, 'Subview length mismatch');
+  for i := 0 to count - 1 do Check(slice[i] = bytes[offset + i], 'Subview byte mismatch');
+  value := UInt64(State) shl 32;
+  Next(State, 1);
+  value := value or State;
+  id := (Ctx as IJSBigIntFactory).NewBigUInt64(value);
+  Check(id.AsString = UIntToStr(value), 'Unsigned BigInt decimal mismatch');
+end;
+
 // The Delphi arrays are an independent model of what each live handle owns.
 procedure CheckHandles(const Runtime: IJSRuntime; var State: UInt32);
 const
@@ -179,6 +201,7 @@ begin
   for I := 1 to Cases do
   try
     CheckCase(Ctx, Reader, State);
+    CheckTypedPayload(Ctx, State);
     CheckHandles(Ctx.Runtime, State);
   except
     on E: Exception do

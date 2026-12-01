@@ -260,6 +260,80 @@ as `EQuickJSScript`. Both methods use the native intrinsics and preserve JS
 number precision rules. Use `Serialize` and `Deserialize` for QuickJS binary
 data.
 
+## Byte buffers and exact integers
+
+Obtain `IJSBinary` from the context. `NewUint8Array(Bytes)` copies the Delphi
+array into independent JavaScript storage. `CopyBytes(Value)` returns an
+independent `TBytes` containing the current bytes of an `ArrayBuffer` or the
+visible range of a `Uint8Array` backed by an ordinary `ArrayBuffer`. A valid
+empty buffer or view yields an empty array. A detached buffer, an out-of-bounds
+view or an unsupported type raises `EQuickJSScript`. Resizing or transferring
+the JS buffer after the call leaves the Delphi copy intact. Run each copy on the
+owner thread or inside `Execute`. The resulting `TBytes` has normal Delphi
+ownership and can be passed to a worker.
+
+`IJSBigIntFactory.NewBigInt64` and `NewBigUInt64` construct primitive BigInts.
+Use `Supports(Value, IJSBigInt, Big)` for a value received from JavaScript.
+`TryGetInt64` and `TryGetUInt64` return false and write zero for out-of-range
+values, including a negative integer requested as unsigned. A JS Number has
+already been rounded to its representable precision. To receive an exact ID
+from a JSON document, agree on its decimal string representation with the sender.
+
+```pascal
+Id := (Ctx as IJSBigIntFactory).NewBigUInt64(High(UInt64));
+Ctx.SetGlobalProperty('id', Id);
+Writeln(Ctx.Eval('id.toString()').AsString);  // 18446744073709551615
+```
+
+## JSON modules
+
+Install a host callback with `(Ctx as IJSModules).SetResourceLoader(Loader)`.
+It receives the normalized module name and the requested `TJSModuleKind`.
+
+| Import | Kind | Source supplied by the loader |
+| --- | --- | --- |
+| `import { x } from "mod"` | `mkJavaScript` | ES module source |
+| `import cfg from "mod" with { type: "json" }` | `mkJson` | Strict JSON text exported as `default` |
+| `import("mod", { with: { type: "json" } })` | `mkJson` | The same JSON resource, resolved asynchronously |
+
+Return true only for name and kind combinations your application serves.
+The binding uses the import attributes to select the format. File extensions
+have no special meaning. Unsupported attributes and type values fail. QuickJS
+caches by normalized name and attributes within each importing context. Static
+and dynamic JSON imports share the same exported object there. Pump
+`Runtime.RunJobs` to finish a dynamic import and inspect its Promise for errors.
+
+The runtime has one active loader. Installing another releases its predecessor.
+Setting the loader to `nil` uninstalls it. Releasing the installing context also
+removes its active registration. Avoid capturing that context in the callback.
+Existing `IJSContext.SetModuleLoader` callbacks continue to supply JavaScript.
+
+## Promise rejection notifications
+
+Obtain `IJSRejectionEvents` from the context whose transitions you want to
+observe. Tracking is off by default. `TrackRejections(Capacity)` starts an
+empty bounded FIFO. Reconfiguring it discards pending entries and resets
+`DroppedRejections`. A capacity of zero disables it.
+
+After evaluation or a job-pump slice, call
+`TryReadRejection(out Promise, Reason, Handled)` in the context execution scope.
+`Handled = False` records a rejection that had no handler at that instant.
+Attaching a handler later produces a second event with `Handled = True`. Both
+carry the same native Promise and original JS reason, including `undefined`.
+A handler already attached before rejection produces no unhandled event.
+Applications choose when to log, correlate the two transitions or ignore them.
+Reading the queue leaves the job queue and Promise state untouched.
+
+The native runtime hook records transitions in the context QuickJS supplies for
+each notification. Sibling contexts have independent queues. The queue holds
+native Promise references until read, reset or context destruction. Returned
+values follow normal `IJSValue` ownership. When the queue is full it keeps the
+oldest entries and increments `DroppedRejections` for each newly missed event.
+A nonzero count means the observed history may contain an unpaired transition.
+
+The [interchange example](examples/interchange/interchange.dpr) imports JSON
+packet metadata, copies a byte subview and observes a rejected 64-bit packet ID.
+
 ## Debugger
 
 Attach one debugger per context. The debugger retains the context. Enable it

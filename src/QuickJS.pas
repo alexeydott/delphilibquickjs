@@ -23,6 +23,10 @@ type
   TJSInterruptEvent = QuickJS.Types.TJSInterruptEvent;
   /// <summary>Supplies ES module source for ModuleName. Set Source and return True on success.</summary>
   TJSModuleLoader = QuickJS.Types.TJSModuleLoader;
+  /// <summary>Format requested by a module import.</summary>
+  TJSModuleKind = QuickJS.Types.TJSModuleKind;
+  /// <summary>Supplies text for a module name and requested format.</summary>
+  TJSResourceLoader = QuickJS.Types.TJSResourceLoader;
   /// <summary>Receives a console level and the space-separated text of the arguments on the executing thread.</summary>
   TJSConsoleEvent = QuickJS.Types.TJSConsoleEvent;
   /// <summary>Called during context teardown, before the native context is freed. Avoid retaining the owning context.</summary>
@@ -161,6 +165,51 @@ type
     function Parse(const Text: string; const SourceName: string = 'input.json'): IJSValue;
     /// <summary>Returns False and empty text for a top-level undefined result. Serialization errors raise EQuickJSScript.</summary>
     function TryStringify(const Value: IJSValue; out Text: string): Boolean;
+  end;
+
+  /// <summary>Copies bytes between Delphi and ordinary JavaScript buffers in the context execution scope.</summary>
+  IJSBinary = interface(IUnknown)
+    ['{37B272F9-6837-4A06-BF43-33036F63427C}']
+    /// <summary>Creates an independent Uint8Array holding a copy of Bytes.</summary>
+    function NewUint8Array(const Bytes: TBytes): IJSValue;
+    /// <summary>Copies an ArrayBuffer or the visible bytes of a Uint8Array. Invalid, detached or out-of-bounds inputs raise EQuickJSScript.</summary>
+    function CopyBytes(const Value: IJSValue): TBytes;
+  end;
+
+  /// <summary>Context constructors for exact signed and unsigned 64-bit JavaScript BigInts.</summary>
+  IJSBigIntFactory = interface(IUnknown)
+    ['{82B3FAB2-4C4E-4E94-9AD2-334038D61971}']
+    /// <summary>Creates a primitive BigInt for the full signed range.</summary>
+    function NewBigInt64(Value: Int64): IJSValue;
+    /// <summary>Creates a primitive BigInt for the full unsigned range.</summary>
+    function NewBigUInt64(Value: UInt64): IJSValue;
+  end;
+
+  /// <summary>Checked conversions available on primitive BigInt values through QueryInterface.</summary>
+  IJSBigInt = interface(IUnknown)
+    ['{16727403-586A-4D5C-8B20-251505538DCD}']
+    /// <summary>Returns False and zero if the BigInt falls outside the signed 64-bit range.</summary>
+    function TryGetInt64(out Value: Int64): Boolean;
+    /// <summary>Returns False and zero if the BigInt falls outside the unsigned 64-bit range.</summary>
+    function TryGetUInt64(out Value: UInt64): Boolean;
+  end;
+
+  /// <summary>Installs the runtime's attribute-aware ES module loader from this context.</summary>
+  IJSModules = interface(IUnknown)
+    ['{0A25E21B-4C1C-4DB9-8993-5552B92D33DA}']
+    /// <summary>Replaces the current loader. Pass nil to uninstall. The installing context owns the registration.</summary>
+    procedure SetResourceLoader(const Loader: TJSResourceLoader);
+  end;
+
+  /// <summary>FIFO notifications for Promise rejection transitions observed in this context.</summary>
+  IJSRejectionEvents = interface(IUnknown)
+    ['{6BF24FC4-DD27-47DD-8F81-84DD136B9D4E}']
+    /// <summary>Starts a fresh bounded queue. Zero disables tracking and discards queued events.</summary>
+    procedure TrackRejections(Capacity: Integer);
+    /// <summary>Reads the oldest observed rejection or late-handler transition and its original reason. False means the queue is empty.</summary>
+    function TryReadRejection(out Promise, Reason: IJSValue; out Handled: Boolean): Boolean;
+    /// <summary>Counts new transitions dropped while the queue was full since the last TrackRejections call.</summary>
+    function DroppedRejections: UInt64;
   end;
 
   /// <summary>An engine heap and its promise job queue.</summary>
@@ -428,6 +477,10 @@ type
   end;
 
 const
+  /// <summary>A request for ordinary ES module source.</summary>
+  mkJavaScript = QuickJS.Types.mkJavaScript;
+  /// <summary>A request for a strict JSON module.</summary>
+  mkJson = QuickJS.Types.mkJson;
   /// <summary>The JavaScript undefined value.</summary>
   jvUndefined = QuickJS.Types.jvUndefined;
   /// <summary>The JavaScript null value.</summary>
@@ -575,6 +628,17 @@ type
     function Clone: IJSValue;
   end;
 
+  TManagedBigInt = class(TManagedValue, IJSBigInt)
+    function ReadBits(Unsigned: Boolean; out Bits: UInt64): Boolean;
+    function TryGetInt64(out Value: Int64): Boolean;
+    function TryGetUInt64(out Value: UInt64): Boolean;
+  end;
+
+  TRejectionEntry = record
+    Promise: JSValue;
+    Handled: Boolean;
+  end;
+
   TManagedPromise = class(TManagedValue, IJSPromise)
     function State: TJSPromiseState;
     function TryGetSettlement(out Value: IJSValue): Boolean;
@@ -585,6 +649,7 @@ type
     FNative: TJSRuntime;
     FNativeOwner: IJSNativeRuntime;
     FContexts: TList<TManagedContext>;
+    FTrackingContexts: Integer;
     FPort: TDeliveryPort;
     FKeepPort: IInterface;
     FPumping, FPreferNative: Boolean;
@@ -608,7 +673,8 @@ type
     function GetContext(Index: Integer): IJSContext;
   end;
 
-  TManagedContext = class(TWeakTarget, IJSContext, IJSPromiseContext, IJSJson)
+  TManagedContext = class(TWeakTarget, IJSContext, IJSPromiseContext, IJSJson,
+    IJSBinary, IJSBigIntFactory, IJSModules, IJSRejectionEvents)
   private
     FNative: TJSContext;
     FNativeOwner: IJSNativeContext;
@@ -616,6 +682,18 @@ type
     FKeepRuntime: IJSRuntime;
     FDeliveries: TDictionary<TDelivery, IInterface>;
     FDeliveryClosed, FChannelRegistered: Boolean;
+    FRejections: TQueue<TRejectionEntry>;
+    FDroppedRejections: UInt64;
+    procedure ReplaceRejectionQueue(Capacity: Integer);
+    procedure TrackRejections(Capacity: Integer);
+    function TryReadRejection(out Promise, Reason: IJSValue; out Handled: Boolean): Boolean;
+    function DroppedRejections: UInt64;
+    procedure SetResourceLoader(const Loader: TJSResourceLoader);
+    function NewUint8Array(const Bytes: TBytes): IJSValue;
+    function CopyBytes(const Value: IJSValue): TBytes;
+    function NewBigInt64(Value: Int64): IJSValue;
+    function NewBigUInt64(Value: UInt64): IJSValue;
+    function OwnChecked(Raw: JSValue): IJSValue;
     procedure ShutdownDeliveries;
     function NewDeferred(out Promise: IJSValue): IJSDeferred;
     procedure CloseDeliveries;
@@ -829,6 +907,7 @@ begin
     guard.Enter(FRuntime, amCleanup);
     ShutdownDeliveries;
     FRuntime.FContexts.Remove(Self);
+    if FRejections <> nil then ReplaceRejectionQueue(0);
     FNativeOwner := nil;
   end;
   inherited;
@@ -1222,6 +1301,183 @@ begin
   Result := FNative.Stringify(Unwrap(Value), Text);
 end;
 
+function TManagedContext.OwnChecked(Raw: JSValue): IJSValue;
+begin
+  if qjs_is_exception(Raw) then FNative.CheckPending;
+  Result := Own(TJSValue.Wrap(Raw));
+end;
+
+function TManagedContext.NewUint8Array(const Bytes: TBytes): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := OwnChecked(JS_NewUint8ArrayCopy(FNative.Handle, Pointer(Bytes), Length(Bytes)));
+end;
+
+function TManagedContext.CopyBytes(const Value: IJSValue): TBytes;
+var
+  guard: TEngineGuard;
+  data: PByte;
+  size: NativeUInt;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  if qjs_byte_span(FNative.Handle, Unwrap(Value).Raw, data, size) < 0 then FNative.CheckPending;
+  if size > NativeUInt(High(NativeInt)) then raise ERangeError.Create('Buffer exceeds Delphi array limit');
+  SetLength(Result, NativeInt(size));
+  if size <> 0 then Move(data^, Result[0], NativeInt(size));
+end;
+
+function TManagedContext.NewBigInt64(Value: Int64): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := OwnChecked(JS_NewBigInt64(FNative.Handle, Value));
+end;
+
+function TManagedContext.NewBigUInt64(Value: UInt64): IJSValue;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Result := OwnChecked(JS_NewBigUint64(FNative.Handle, Value));
+end;
+
+function TManagedBigInt.ReadBits(Unsigned: Boolean; out Bits: UInt64): Boolean;
+var
+  guard: TEngineGuard;
+  status: Integer;
+begin
+  guard.Enter(FCtx.FRuntime, amCall);
+  status := qjs_try_bigint64(FCtx.FNative.Handle, FRaw.Raw, Ord(Unsigned), Bits);
+  if status < 0 then FCtx.FNative.CheckPending;
+  Result := status <> 0;
+end;
+
+function TManagedBigInt.TryGetInt64(out Value: Int64): Boolean;
+var
+  bits: UInt64;
+begin
+  Result := ReadBits(False, bits);
+  Value := Int64(bits);
+end;
+
+function TManagedBigInt.TryGetUInt64(out Value: UInt64): Boolean;
+begin
+  Result := ReadBits(True, Value);
+end;
+
+procedure TManagedContext.SetResourceLoader(const Loader: TJSResourceLoader);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  FNative.SetResourceLoader(Loader);
+end;
+
+// The engine calls this while mutating a Promise. Capture only a native
+// reference in the preallocated ring. No application callback runs here.
+procedure CaptureRejection(ctx: PJSContext; promise, reason: JSValue;
+  handled: Integer; opaque: Pointer); cdecl;
+var
+  rt: TManagedRuntime;
+  target: TManagedContext;
+  native: Pointer;
+  i: Integer;
+  entry: TRejectionEntry;
+begin
+  rt := TManagedRuntime(opaque);
+  native := JS_GetContextOpaque(ctx);
+  for i := 0 to rt.FContexts.Count - 1 do
+  begin
+    target := rt.FContexts[i];
+    if Pointer(target.FNative) <> native then Continue;
+    if target.FRejections = nil then Exit;
+    if target.FRejections.Count = target.FRejections.Capacity then
+    begin
+      if target.FDroppedRejections < High(UInt64) then Inc(target.FDroppedRejections);
+      Exit;
+    end;
+    entry.Promise := qjs_dup_value(ctx, promise);
+    entry.Handled := handled <> 0;
+    target.FRejections.Enqueue(entry);
+    Exit;
+  end;
+end;
+
+procedure TManagedContext.ReplaceRejectionQueue(Capacity: Integer);
+var
+  old, queue: TQueue<TRejectionEntry>;
+begin
+  queue := nil;
+  if Capacity > 0 then
+  begin
+    queue := TQueue<TRejectionEntry>.Create;
+    try
+      queue.Capacity := Capacity;
+    except
+      queue.Free;
+      raise;
+    end;
+  end;
+  old := FRejections;
+  FRejections := queue;
+  FDroppedRejections := 0;
+  if (old = nil) and (queue <> nil) then
+  begin
+    Inc(FRuntime.FTrackingContexts);
+    if FRuntime.FTrackingContexts = 1 then
+      JS_SetHostPromiseRejectionTracker(FRuntime.FNative.Handle, @CaptureRejection, FRuntime);
+  end
+  else if (old <> nil) and (queue = nil) then
+  begin
+    Dec(FRuntime.FTrackingContexts);
+    if FRuntime.FTrackingContexts = 0 then
+      JS_SetHostPromiseRejectionTracker(FRuntime.FNative.Handle, nil, nil);
+  end;
+  if old <> nil then
+  try
+    while old.Count > 0 do qjs_free_value(FNative.Handle, old.Dequeue.Promise);
+  finally
+    old.Free;
+  end;
+end;
+
+procedure TManagedContext.TrackRejections(Capacity: Integer);
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  if Capacity < 0 then raise EArgumentOutOfRangeException.Create('Capacity');
+  ReplaceRejectionQueue(Capacity);
+end;
+
+function TManagedContext.TryReadRejection(out Promise, Reason: IJSValue; out Handled: Boolean): Boolean;
+var
+  guard: TEngineGuard;
+  entry: TRejectionEntry;
+begin
+  guard.Enter(FRuntime, amCall, Self);
+  Handled := False;
+  Promise := nil;
+  Reason := nil;
+  if (FRejections = nil) or FRejections.IsEmpty then Exit(False);
+  entry := FRejections.Dequeue;
+  Promise := Own(TJSValue.Wrap(entry.Promise));
+  Reason := Own(TJSValue.Wrap(JS_PromiseResult(FNative.Handle, entry.Promise)));
+  Handled := entry.Handled;
+  Result := True;
+end;
+
+function TManagedContext.DroppedRejections: UInt64;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(FRuntime, amCall);
+  Result := FDroppedRejections;
+end;
+
 function TManagedContext.Pin: IJSContext;
 var
   keep: IInterface;
@@ -1290,6 +1546,8 @@ begin
   try
     if Raw.IsObject and (JS_PromiseState(FNative.Handle, Raw.Raw) >= 0) then
       Result := TManagedPromise.Create(Self, Raw)
+    else if Raw.Kind = jvBigInt then
+      Result := TManagedBigInt.Create(Self, Raw)
     else
       Result := TManagedValue.Create(Self, Raw);
   except

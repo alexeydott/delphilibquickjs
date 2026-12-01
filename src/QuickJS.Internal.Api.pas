@@ -70,6 +70,15 @@ type
   JSModuleLoaderFunc = function(ctx: PJSContext; module_name: PAnsiChar;
     opaque: Pointer): PJSModuleDef; cdecl;
 
+  /// <summary>Loads a module with the import attributes supplied by QuickJS.</summary>
+  JSModuleLoaderFunc2 = function(ctx: PJSContext; name: PAnsiChar; opaque: Pointer;
+    attrs: JSValue): PJSModuleDef; cdecl;
+  /// <summary>Validates the property names of an import attributes object.</summary>
+  JSModuleCheckAttributes = function(ctx: PJSContext; opaque: Pointer; attrs: JSValue): Integer; cdecl;
+  /// <summary>Receives borrowed Promise and reason values on a rejection or a late handler.</summary>
+  JSRejectionTracker = procedure(ctx: PJSContext; promise, reason: JSValue;
+    handled: Integer; opaque: Pointer); cdecl;
+
   /// <summary>Called periodically by the runtime. Return nonzero to interrupt execution.</summary>
   JSInterruptHandler = function(rt: PJSRuntime; opaque: Pointer): Integer; cdecl;
 
@@ -400,6 +409,23 @@ function JS_IsJobPending(rt: PJSRuntime): Integer; cdecl; external name JS_SYM_P
 /// <summary>Installs the module normalizer, loader and shared host pointer for the runtime.</summary>
 procedure JS_SetModuleLoaderFunc(rt: PJSRuntime; module_normalize: JSModuleNormalizeFunc;
   module_loader: JSModuleLoaderFunc; opaque: Pointer); cdecl; external name JS_SYM_PREFIX + 'JS_SetModuleLoaderFunc';
+/// <summary>Installs the attribute-aware loader and key validator for this heap.</summary>
+procedure JS_SetModuleLoaderFunc2(rt: PJSRuntime; normalize: JSModuleNormalizeFunc;
+  loader: JSModuleLoaderFunc2; check: JSModuleCheckAttributes; opaque: Pointer); cdecl; external name JS_SYM_PREFIX + 'JS_SetModuleLoaderFunc2';
+/// <summary>Accepts the type attribute and rejects other keys with a pending exception.</summary>
+function qjs_check_import_keys(ctx: PJSContext; opaque: Pointer; attrs: JSValue): Integer; cdecl; external name JS_SYM_PREFIX + 'qjs_check_import_keys';
+/// <summary>Returns zero for JavaScript, one for strict JSON and minus one on error.</summary>
+function qjs_module_kind(ctx: PJSContext; attrs: JSValue): Integer; cdecl; external name JS_SYM_PREFIX + 'qjs_module_kind';
+/// <summary>Parses a strict JSON document as a default-only module, or returns nil on error.</summary>
+function qjs_parse_json_module(ctx: PJSContext; name, source: PAnsiChar; length: NativeUInt): PJSModuleDef; cdecl; external name JS_SYM_PREFIX + 'qjs_parse_json_module';
+/// <summary>Installs a native Promise transition hook, or nil to turn tracking off.</summary>
+procedure JS_SetHostPromiseRejectionTracker(rt: PJSRuntime; callback: JSRejectionTracker; opaque: Pointer); cdecl; external name JS_SYM_PREFIX + 'JS_SetHostPromiseRejectionTracker';
+/// <summary>Creates a Uint8Array whose storage is a copy of the supplied bytes.</summary>
+function JS_NewUint8ArrayCopy(ctx: PJSContext; data: PByte; length: NativeUInt): JSValue; cdecl; external name JS_SYM_PREFIX + 'JS_NewUint8ArrayCopy';
+/// <summary>Borrows the visible bytes of an ordinary ArrayBuffer or Uint8Array until the next engine call.</summary>
+function qjs_byte_span(ctx: PJSContext; value: JSValue; out data: PByte; out length: NativeUInt): Integer; cdecl; external name JS_SYM_PREFIX + 'qjs_byte_span';
+/// <summary>Returns one for an exact conversion, zero for a type or range mismatch and minus one for an engine exception.</summary>
+function qjs_try_bigint64(ctx: PJSContext; value: JSValue; is_unsigned: Integer; out bits: UInt64): Integer; cdecl; external name JS_SYM_PREFIX + 'qjs_try_bigint64';
 /// <summary>Resolves dependencies of a compiled module. A negative result indicates an exception.</summary>
 function JS_ResolveModule(ctx: PJSContext; obj: JSValue): Integer; cdecl; external name JS_SYM_PREFIX + 'JS_ResolveModule';
 /// <summary>Returns an owned reference to the module's import.meta object.</summary>

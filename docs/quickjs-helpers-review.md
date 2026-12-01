@@ -1,16 +1,10 @@
-# Delphi helpers for QuickJS 2026-06-04
+# Delphi helper review for QuickJS 2026-06-04
 
-**Design for review · 1 December 2026.** Based on DelphiLIBQuickJS `27aaf6e` and QuickJS `0ba79d5`. The first release should expose strict JSON, Promise inspection, a host-owned Promise resolver, and a bounded job pump. A second release can add byte buffers and exact 64-bit BigInt conversion. These operations avoid application-specific JavaScript glue and give Delphi callers ownership and failure contracts they can test.
-
-### Implemented decision
-
-The first increment includes strict JSON, native Promise inspection, a bounded
-runtime job pump and direct submission from arbitrary Delphi worker threads.
-`IJSPromiseContext.NewDeferred(out Promise)` separates the producer ticket from
-the Promise that retains the context. Closing the channel cancels queued work.
-The approved worker scenario therefore needs no producer-side `Execute`.
-The tables below record the initial proposal. The [public contract](../README.md#promises-and-worker-delivery)
-and [working example](../examples/promises/worker_promise.dpr) describe the delivered API.
+Reviewed on 1 December 2026 against the pinned QuickJS fork at `0ba79d5`.
+The original host baseline was `27aaf6e`. Commit `827acc4` added strict JSON,
+native Promise inspection, deferred worker delivery and bounded job pumping.
+The subsequent implementation covers byte buffers, checked BigInts, JSON
+module imports and rejection notifications. [Public API and ownership rules](../README.md)
 
 ## What changed since the March 2021 baseline
 
@@ -24,47 +18,55 @@ and [working example](../examples/promises/worker_promise.dpr) describe the deli
 
 Promises, strict JSON, typed arrays and the rejection-tracker hook already existed in the earlier engine. The recent releases increase their utility. The missing piece in several cases is the managed Delphi API. [Pinned changelog](https://github.com/alexeydott/quickjs/blob/0ba79d5865e0aedacb53679aaba58c85d498c442/Changelog) · [QuickJS embedding manual](https://bellard.org/quickjs/quickjs.html)
 
-## Proposed public surface
+## Decisions and trade-offs
 
-These are proposed signatures. Each new service is an `IUnknown` interface with its own GUID. Context and runtime services are obtained by `Supports` or `QueryInterface` on the existing factory products. Every view of the same object must return the same controlling `IUnknown`. A factory-created context remains sufficient to use the helpers.
+| Requirement | Delivered API | Choice and trade-off |
+| --- | --- | --- |
+| Strict JSON | `IJSJson.Parse`, `TryStringify` | Native parsing and serialization work with replaced globals. Top-level `undefined` has no JSON text. The value `null` serializes to the four-character document. Parse and `toJSON` exceptions reach Delphi. JSON numbers use JavaScript Number precision. |
+| Promise inspection and submission | `IJSPromise`, `IJSPromiseContext.NewDeferred`, `IJSDeferred.Resolve/Reject` | The value retains the consumer context. A separate producer ticket accepts the first submission on any worker. The runtime delivers under the execution guard. Closing a channel cancels queued submissions. A native Promise can stay pending through thenable adoption. |
+| Job budget | `IJSRuntimeJobs.RunJobs(MaxJobs)` | Host deliveries and JS jobs share a budget across the heap. Zero and nested pumps return zero. A single dispatched job can run arbitrary script. |
+| Byte buffers | `IJSBinary.NewUint8Array`, `CopyBytes` | One copy per direction gives each side independent ownership. Reading a view uses its current offset and length and reports detachment or out-of-bounds access. |
+| Exact 64-bit integers | `IJSBigIntFactory`, `IJSBigInt.TryGetInt64/TryGetUInt64` | BigInts support the full signed and unsigned Delphi ranges. The C bridge reconstructs a BigInt from the low word and compares it with the original before reporting success. RTTI now uses the same check. Large conversions may allocate a temporary BigInt. |
+| JSON modules | `IJSModules.SetResourceLoader` | The host accepts specific name and kind pairs. Strict native JSON parsing preserves data keys such as `__proto__`. The engine handles module identity. The source-only loader still serves JavaScript. |
+| Unhandled rejections | `IJSRejectionEvents.TrackRejections/TryReadRejection` | A runtime hook records transitions in bounded per-context queues. Applications read them at chosen points after engine calls. This avoids reentrant Delphi notifications during Promise settlement. Later handlers and FIFO overflow are observable. |
 
-| Priority | Delphi contract | Benefit | Cost or observable limit |
-| --- | --- | --- | --- |
-| First | `IJSJson.Parse(const Text, SourceName: string): IJSValue` and `TryStringify(const Value: IJSValue; out Text: string): Boolean` | Read documents with source-labelled errors and write standard JSON without building source strings or changing globals. | JS numbers use binary64. A top-level `undefined` has no JSON text. Accessors and `toJSON` can execute JS. Cycles and native BigInt can raise. |
-| First | `IJSPromise.State` and `TryGetSettlement(out Value: IJSValue): Boolean` | Inspect the actual native Promise returned by `Eval`, `Call` or `EvalModule`. Preserve the original rejection reason, including primitive values. | Pending, fulfilled with `undefined`, and rejected with `undefined` are distinct. A thenable is an ordinary object until JS explicitly assimilates it. |
-| First | `IJSRuntimeJobs.RunJobs(MaxJobs: Integer): Integer` | Process a bounded slice of the existing runtime-wide queue in an application loop. Share its context-pinning, error and shutdown logic. | A single job can run arbitrary script. The job count bounds dispatches only. Interrupt policy controls work within a job. An empty queue can coexist with a pending Promise. |
-| First | `IJSPromiseFactory.NewDeferred: IJSDeferred` with `Promise`, `Resolve(Value)` and `Reject(Reason)` | Complete a Delphi operation through the native resolving functions. JS callers can use ordinary `await`. | The native pair and context must stay alive until settlement or release. Resolving with another Promise can leave the JS result pending after the resolver has been consumed. |
-| Second | `IJSBinary.NewUint8Array(const Bytes: TBytes): IJSValue` and `CopyBytes(const Value: IJSValue): TBytes` | Pass file contents, network payloads and subarrays without JSON, Base64 or per-byte Delphi calls. | One data copy per direction. Define accepted inputs as ArrayBuffer and Uint8Array. Copy a subview's byte range and distinguish zero length from detached storage. |
-| Second | Signed and unsigned 64-bit BigInt constructors and checked `TryGetInt64` / `TryGetUInt64` on a BigInt view | Preserve database IDs, counters and bit masks above the Number safe-integer range. `NewInteger` keeps its existing Number semantics. | The native narrowing conversion can wrap. Check type and range explicitly, including negative-to-unsigned and the first values beyond both limits. |
+All services are GUID-bearing interfaces available through the factory's
+existing contexts and values. [Worker delivery example](../examples/promises/worker_promise.dpr) · [Interchange example](../examples/interchange/interchange.dpr)
 
-### JSON and Promise semantics for approval
+## Verification
 
-1. **JSON** uses `JS_ParseJSON` with a length-counted, NUL-terminated UTF-8 buffer and `JS_JSONStringify` with default JS semantics. `TryStringify` returns false and clears `Text` only when JS produces `undefined`. A native parsing or serialization exception becomes `EQuickJSScript`. The valid JSON text `null` succeeds. Keep the existing binary `Serialize` and `Deserialize` contracts. Extended JSON and `System.JSON` conversions would require separate format, number and ownership contracts.
-2. **Promise identity** is exposed through `Supports(Value, IJSPromise, P)` only for native Promise values. Classify objects using `JS_PromiseState` and test its signed return before converting to a Delphi enum. `JS_PromiseResult` already returns an owned reference. Wrap that reference once. The settlement API returns the fulfillment value or rejection reason according to `State`. Reading it leaves the queue untouched.
-3. **Scheduling and ownership** follow the existing runtime guard. An isolated worker sends completion data to the owner thread. With a shared context, a worker enters `IJSSharedContext.Execute` to resolve or reject. Native settlement and microtask execution remain separate. Repeated settlement is idempotent. Clear both resolver references after the first call and cover partial construction, early release and context teardown. External I/O can keep a Promise pending. A blocking `Await` has no sound default scheduling policy for this library.
-4. **Job budgets** use zero as a no-op and reject negative values. Budget one must dispatch at most one job across sibling contexts. Keep `IJSRuntime.RunJobs` for existing callers. Prevent a nested pump from bypassing the caller's budget, or document nested pumping as a separate run before exposing this operation.
+RAD Studio 12 Release builds and executable checks cover Win32 and Win64.
+Regression cases check ownership across copied subviews, resize and transfer,
+empty buffers, exact BigInt boundaries, both directions of range overflow,
+static and dynamic JSON imports, cache identity, loader replacement, a late
+Promise handler, FIFO overflow and sibling-context teardown. A shared-context
+worker test passes copied bytes and the maximum UInt64 through rejection
+reasons. The heap runner leaves queued notifications for context teardown on
+four workers. Seeded fuzz cases compare subviews with independent Delphi byte
+slices and unsigned BigInt text with Delphi decimal formatting.
 
-The binding already offers `EvalModule`, `Compile`, `EvalCompiled`, `RunJobs`, `Serialize` and `Deserialize`. Its current module callback supplies JavaScript source by name. [Public Delphi API](https://github.com/alexeydott/delphilibquickjs/blob/27aaf6ef7bc9a027e8da433afc5a9607b0e9f20e/src/QuickJS.pas) · [Job pump and loader](https://github.com/alexeydott/delphilibquickjs/blob/27aaf6ef7bc9a027e8da433afc5a9607b0e9f20e/src/QuickJS.Internal.Context.pas) · [Pinned native API](https://github.com/alexeydott/quickjs/blob/0ba79d5865e0aedacb53679aaba58c85d498c442/quickjs.h)
+| Check | Result on Win32 and Win64 |
+| --- | --- |
+| `python scripts/build.py --repro` | Four engine and port objects matched byte for byte across two builds. The symbol check found no unresolved imports. |
+| `python scripts/test.py --skip-build` | All eight architecture/suite combinations passed. The compiler emitted summaries for 680 of 680 XMLDoc declaration entries per target. |
+| DUnitX built with delphi-compiler-mcp, Release | Each architecture passed 100 of 100 tests in 20 consecutive runs, with zero skipped. |
+| `qjs_heap.exe` | Five additional runs per architecture, each with four workers and 256 measured context cycles. Every run ended at the initial live-block count. |
+| `qjs_fuzz.exe <seed> 1024` | Seeds 1, 42, 120315 and 20261201 passed on both architectures. The guarded allocator reported zero live allocations at teardown. |
+| Examples built with `dcc32` and `dcc64` | All nine console examples ran on both targets. The interchange example preserved packet ID 18446744073709551615 and returned the two expected bytes. |
+
+The original probe on both architectures observed JSON Number input
+`9007199254740993` rounding to `9007199254740992`. Promise chains and
+top-level await each produced 42 after running jobs. Built-in Uint8Array
+Base64 and iterator helpers were callable directly from JS. The Win32 and
+Win64 builds exposed `Promise.try`, resizable buffers, `Float16Array`,
+`RegExp.escape`, `WeakRef` and `FinalizationRegistry`.
 
 ## Other candidates
 
-| Candidate | Decision and reason |
+| Candidate | Assessment |
 | --- | --- |
-| JSON modules and import attributes | A useful follow-up for configuration files. Introduce an attribute-aware loader using `JS_SetModuleLoaderFunc2` with an explicit resource kind. Validate the requested type, return the parsed value as the default export, preserve module identity across repeated imports and retain the existing source loader. The CLI also makes filesystem and JSON5 policy choices that belong to each host. |
-| Unhandled rejection notifications | Useful for diagnostics. Offer an opt-in runtime observer after the job contract is established. Distinguish newly unhandled and subsequently handled events. Copy or retain the reason if it must outlive the callback. Reporting it as fatal immediately would break scripts that install a handler later. |
-| Property keys, debugger columns and value formatting | Small independent follow-ups. Own-key enumeration should define treatment of symbols and enumerability and free the native enumeration table on errors. A debugger column needs an explicit base and verification with multibyte source. Pretty printing should bound output and expose a diagnostic operation separate from program data. |
-| Base64, hex, Float16Array, iterators, Set/Map methods, regexp and string utilities | Provide short JS examples. Expose bytes first. Per-method Delphi forwarding would duplicate ordinary JS calls and introduce conversion and callback costs without improving host ownership. |
-| WeakRef and FinalizationRegistry | Available to scripts. A JS finalizer cannot promise when a Delphi resource will be released. Preserve the existing RTTI cache and interface ownership. |
-| `os`, `std`, Atomics, Intl and Temporal | The Windows build and loader determine availability. Adding OS services or JavaScript shared-memory concurrency would require explicit host and synchronization policy. Optional Intl and Temporal require build and size decisions. |
-| BigFloat, BigDecimal, allocator and interpreter changes | BigFloat and BigDecimal were removed upstream. Compact BigInt, the allocator and interpreter optimizations already benefit callers. A legacy numeric implementation would introduce a separate maintenance commitment. |
-
-## Evidence and acceptance tests
-
-A temporary Delphi console probe ran against both published object configurations with RAD Studio 12 (23.0). A Promise chain and a module using top-level await each produced **42** after `RunJobs`. `new Uint8Array([1,2,3]).toBase64()` returned `AQID` and an iterator transform returned `2,3`. Both targets exposed `Promise.try`, `Promise.withResolvers`, resizable buffers, `Float16Array`, `RegExp.escape`, `WeakRef` and `FinalizationRegistry`. The global names `Atomics`, `Intl`, `Temporal` and `std` were undefined. Parsing the JSON number `9007199254740993` produced `9007199254740992` on both targets. These measurements exercise existing JS capabilities. The following tests belong to the proposed Delphi implementation.
-
-- JSON should round-trip Unicode and embedded NUL in a JSON string, reject malformed input with its source name, distinguish top-level `undefined` from `null`, and propagate a throwing `toJSON` or cycle. Test a changed global `JSON` object to verify that the helper still uses the native entry points.
-- Promise tests should cover all three states, arbitrary rejection reasons, fulfilled `undefined`, thenable adoption, repeated settlement, an empty job queue with a pending Promise, reentrant callbacks and independent sibling contexts. Assert `IUnknown` identity and rejection of incompatible runtimes. Drive cross-thread tests with events and bounded waits.
-- Binary tests should exercise empty, detached, resized and offset subviews. Mutating the source after a copy must preserve the returned bytes. BigInt tests should cover both signed and unsigned limits, one past each boundary, and lossless conversion of an integer above 2^53.
-- Run these through the existing Win32 and Win64 DUnitX, XMLDoc, heap and guarded allocation checks. Add one native Promise completion example and one JSON document example using only public interfaces.
-
-**Decision recorded.** Strict JSON, nonblocking Promise inspection and a bounded job pump form the first increment. The dispatcher also accepts direct worker settlement. Buffer copying, checked BigInt conversion, JSON module imports and rejection logging remain candidates for a later increment.
+| Base64, hex, Float16Array, iterator and collection methods | Callable from JS today. A separate Delphi method per operation would add conversion costs. The byte helper already addresses the host ownership boundary. |
+| Own property keys, debugger columns and diagnostic value formatting | Independent extensions with separate contracts for symbol keys, source offsets and output bounds. |
+| WeakRef and FinalizationRegistry | Available to scripts. Delphi resources continue to use reference counting and explicit cleanup. |
+| CLI `os` and `std` modules, shared memory, Intl and Temporal | Each would need a host or build policy. The selected changes use the existing Windows engine configuration. |
+| Legacy BigFloat and BigDecimal | Upstream removed these extensions. Native BigInt covers the exact integer use case. |

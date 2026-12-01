@@ -188,7 +188,7 @@ type
     FFreeSlots: TList<Integer>;
     FFinalizers: TList<TQJSContextFinalizer>;
     FConsoleHandler: TJSConsoleEvent;
-    FModuleLoader: TJSModuleLoader;
+    FModuleLoader: TJSResourceLoader;
     FLastError: string;
     FDebugger: TJSContextDebugger;
     FLifetime: TFunc<IInterface>;
@@ -297,6 +297,8 @@ type
 
     /// <summary>installs the ES module loader; the callback supplies the sources</summary>
     procedure SetModuleLoader(const Loader: TJSModuleLoader);
+    /// <summary>Installs the runtime loader for JavaScript and strict JSON resources. The installing context owns the callback.</summary>
+    procedure SetResourceLoader(const Loader: TJSResourceLoader);
 
     /// <summary>text of the last JavaScript exception</summary>
     property LastError: string read FLastError;
@@ -604,12 +606,13 @@ begin
 end;
 
 function ModuleLoaderBridge(ctx: PJSContext; module_name: PAnsiChar;
-  opaque: Pointer): PJSModuleDef; cdecl;
+  opaque: Pointer; attrs: JSValue): PJSModuleDef; cdecl;
 var
   C: TJSContext;
   name, source: string;
   keep: IInterface;
-  loader: TJSModuleLoader;
+  loader: TJSResourceLoader;
+  kind: Integer;
   text: UTF8String;
   moduleValue: JSValue;
 begin
@@ -623,10 +626,14 @@ begin
     loader := C.FModuleLoader;
     if not Assigned(loader) then
       raise EQuickJS.CreateFmt('no module loader installed for "%s"', [name]);
-    if not loader(name, source) then
+    kind := qjs_module_kind(ctx, attrs);
+    if kind < 0 then Exit;
+    if not loader(name, TJSModuleKind(kind), source) then
       raise EQuickJS.CreateFmt('module not found: "%s"', [name]);
-    text := Utf8Text(source);
-    moduleValue := JS_Eval(ctx, PAnsiChar(text), Length(text), module_name,
+    text := Utf8Text(source) + #0;
+    if kind = Ord(mkJson) then
+      Exit(qjs_parse_json_module(ctx, module_name, PAnsiChar(text), Length(text) - 1));
+    moduleValue := JS_Eval(ctx, PAnsiChar(text), Length(text) - 1, module_name,
       JS_EVAL_TYPE_MODULE or JS_EVAL_FLAG_COMPILE_ONLY);
     if qjs_is_exception(moduleValue) then
       Exit;
@@ -771,8 +778,16 @@ begin
 end;
 
 procedure TJSRuntime.SetLoaderOwner(ACtx: TJSContext);
+var
+  previous: TJSContext;
 begin
+  previous := FLoaderContext;
   FLoaderContext := ACtx;
+  if Assigned(ACtx.FModuleLoader) then
+    JS_SetModuleLoaderFunc2(Handle, nil, @ModuleLoaderBridge, @qjs_check_import_keys, ACtx)
+  else
+    ClearLoaderOwner(ACtx);
+  if (previous <> nil) and (previous <> ACtx) then previous.FModuleLoader := nil;
 end;
 
 procedure TJSRuntime.ClearLoaderOwner(ACtx: TJSContext);
@@ -1497,15 +1512,28 @@ begin
 end;
 
 procedure TJSContext.SetModuleLoader(const Loader: TJSModuleLoader);
+var
+  sourceLoader: TJSModuleLoader;
+begin
+  if not Assigned(Loader) then
+  begin
+    SetResourceLoader(nil);
+    Exit;
+  end;
+  sourceLoader := Loader;
+  SetResourceLoader(
+    function(const Name: string; Kind: TJSModuleKind; out Source: string): Boolean
+    begin
+      if Kind <> mkJavaScript then Exit(False);
+      Result := sourceLoader(Name, Source);
+    end);
+end;
+
+procedure TJSContext.SetResourceLoader(const Loader: TJSResourceLoader);
 begin
   GetHandle;
-  if FRuntime = nil then
-    raise EQuickJS.Create('SetModuleLoader: the context is already released');
   FModuleLoader := Loader;
-  // the loader lives on the runtime: remember which context serves it so a
-  // later Free of that context can detach it instead of leaving a stale Self
   FRuntime.SetLoaderOwner(Self);
-  JS_SetModuleLoaderFunc(FRuntime.Handle, nil, @ModuleLoaderBridge, Self);
 end;
 
 end.

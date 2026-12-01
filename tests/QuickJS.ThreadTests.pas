@@ -9,6 +9,7 @@ type
   [TestFixture]
   TQuickJSThreadTests = class
   public
+    [Test] procedure SharedWorkersCanObserveRejectionsAndReadTypedPayloads;
     [Test] procedure WorkersCompeteForOneSettlementWithoutTakingTheEngineLock;
     [Test] procedure ClosingOneChannelDropsOnlyItsQueuedDeliveries;
     [Test] procedure QueuedValueAndWorkerTicketAllowFinalContextRelease;
@@ -103,9 +104,45 @@ begin
     start.SetEvent;
     for i := 0 to High(workers) do
       workers[i].Free;
-    start := nil;
+    start.Free;
     allReady.Free;
   end;
+end;
+
+procedure TQuickJSThreadTests.SharedWorkersCanObserveRejectionsAndReadTypedPayloads;
+var
+  session: IJSSharedContext;
+  completed: Integer;
+begin
+  completed := 0;
+  session := QuickJSFactory.NewSharedContext;
+  session.Execute(procedure(ctx: IJSContext)
+    begin (ctx as IJSRejectionEvents).TrackRejections(2); end);
+  RunTogether(procedure
+    var i: Integer;
+    begin
+      for i := 1 to Iterations do
+        session.Execute(procedure(ctx: IJSContext)
+          var
+            event, reason: IJSValue;
+            handled: Boolean;
+            exact: UInt64;
+            bytes: TBytes;
+          begin
+            ctx.SetGlobalProperty('id', (ctx as IJSBigIntFactory).NewBigUInt64(High(UInt64)));
+            ctx.SetGlobalProperty('data', (ctx as IJSBinary).NewUint8Array(TBytes.Create(2, 42)));
+            ctx.Eval('Promise.reject({id, data:data.subarray(1)})');
+            if not (ctx as IJSRejectionEvents).TryReadRejection(event, reason, handled) or handled then
+              raise Exception.Create('Missing rejection');
+            ctx.SetGlobalProperty('reason', reason);
+            bytes := (ctx as IJSBinary).CopyBytes(ctx.Eval('reason.data'));
+            if (Length(bytes) <> 1) or (bytes[0] <> 42) then raise Exception.Create('Incorrect subview');
+            if not (ctx.Eval('reason.id') as IJSBigInt).TryGetUInt64(exact) or (exact <> High(UInt64)) then
+              raise Exception.Create('Incorrect rejection ID');
+            Inc(completed);
+          end);
+    end);
+  Assert.AreEqual(WorkerCount * Iterations, completed);
 end;
 
 procedure TQuickJSThreadTests.WorkersCompeteForOneSettlementWithoutTakingTheEngineLock;

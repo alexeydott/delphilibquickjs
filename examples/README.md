@@ -28,6 +28,12 @@ worker. The owner waits on the runtime mailbox, runs the jobs, and checks that
 the JS reaction produced 42. The example closes its delivery channel before
 releasing the worker and context.
 
+## interchange
+
+`interchange/interchange.dpr` loads packet metadata through a JSON import,
+copies a two-byte view and reports a rejected packet ID of 18446744073709551615.
+It also reads the second notification after JavaScript attaches a handler.
+
 ## rtti
 
 `rtti/rtti_demo.dpr` publishes an `IGreeting` backed by Delphi's
