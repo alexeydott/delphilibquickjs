@@ -231,6 +231,15 @@ type
     function WaitForDelivery(TimeoutMs: Cardinal): Boolean;
   end;
 
+  /// <summary>Queries runtime work that can be dispatched by the next jobs pump.</summary>
+  IJSRuntimeJobState = interface(IUnknown)
+    ['{91282456-2AC6-408D-83BD-F485762D2B24}']
+    /// <summary>Reports queued JavaScript jobs or worker deliveries without executing any.</summary>
+    /// <returns>True when a job or delivery is ready at the instant of the check.</returns>
+    /// <remarks>Observe from the runtime execution scope. A producer can enqueue work after the check.</remarks>
+    function HasPendingJobs: Boolean;
+  end;
+
   /// <summary>Context service for strict JSON text interchange.</summary>
   IJSJson = interface(IUnknown)
     ['{E45F8F55-8FAA-4D2B-B683-636B93269A75}']
@@ -762,7 +771,7 @@ type
     function TryGetSettlement(out Value: IJSValue): Boolean;
   end;
 
-  TManagedRuntime = class(TInterfacedObject, IJSRuntime, IJSRuntimeJobs)
+  TManagedRuntime = class(TInterfacedObject, IJSRuntime, IJSRuntimeJobs, IJSRuntimeJobState)
   private
     FNative: TJSRuntime;
     FNativeOwner: IJSNativeRuntime;
@@ -785,6 +794,7 @@ type
     function RunJobs: Integer; overload;
     function RunJobs(MaxJobs: Integer): Integer; overload;
     function WaitForDelivery(TimeoutMs: Cardinal): Boolean;
+    function HasPendingJobs: Boolean;
     function GetRunningJobs: Boolean;
     function GetInterruptHandler: TJSInterruptEvent;
     function GetContextCount: Integer;
@@ -1352,6 +1362,14 @@ var
 begin
   guard.Enter(FRuntime, amCall, Self);
   ShutdownDeliveries;
+end;
+
+function TManagedRuntime.HasPendingJobs: Boolean;
+var
+  guard: TEngineGuard;
+begin
+  guard.Enter(Self, amCall, Self);
+  Result := (JS_IsJobPending(FNative.Handle) <> 0) or WaitForDelivery(0);
 end;
 
 function TManagedRuntime.WaitForDelivery(TimeoutMs: Cardinal): Boolean;

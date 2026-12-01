@@ -481,6 +481,8 @@ begin
   foreign := QuickJSFactory.NewContext;
   jobs := ctx.Runtime as IJSRuntimeJobs;
   CheckIdentity(jobs, IJSRuntimeJobs);
+  CheckIdentity(ctx.Runtime as IJSRuntimeJobState, IJSRuntime);
+  Assert.IsFalse((ctx.Runtime as IJSRuntimeJobState).HasPendingJobs);
   CheckIdentity(ctx as IJSJson, IJSContext);
   CheckIdentity(ctx as IJSPromiseContext, IJSContext);
   ticket := (ctx as IJSPromiseContext).NewDeferred(v);
@@ -490,6 +492,7 @@ begin
   Assert.WillRaise(procedure begin ticket.Resolve(foreign.Null); end, EQuickJS);
   Assert.IsTrue(ticket.State = dsPending);
   Assert.IsTrue(ticket.Reject(ctx.Undefined));
+  Assert.IsTrue((ctx.Runtime as IJSRuntimeJobState).HasPendingJobs);
   Assert.IsFalse(ticket.Resolve('late'));
   promise := v as IJSPromise;
   Assert.IsFalse(promise.TryGetSettlement(reason));
@@ -501,6 +504,15 @@ begin
   pending := ctx.Eval('new Promise(()=>{})');
   Assert.AreEqual(0, jobs.RunJobs(8));
   Assert.IsTrue((pending as IJSPromise).State = psPending);
+  Assert.IsFalse((ctx.Runtime as IJSRuntimeJobState).HasPendingJobs);
+  ctx.Eval('globalThis.seen = 0; Promise.resolve().then(() => seen++).then(() => seen++)');
+  Assert.IsTrue((ctx.Runtime as IJSRuntimeJobState).HasPendingJobs, 'Native Promise job is ready');
+  Assert.AreEqual(0, ctx.GetGlobalProperty('seen').AsInteger);
+  Assert.AreEqual(1, jobs.RunJobs(1));
+  Assert.IsTrue((ctx.Runtime as IJSRuntimeJobState).HasPendingJobs);
+  Assert.AreEqual(1, jobs.RunJobs(1));
+  Assert.IsFalse((ctx.Runtime as IJSRuntimeJobState).HasPendingJobs);
+  Assert.AreEqual(2, ctx.GetGlobalProperty('seen').AsInteger);
 end;
 
 procedure TQuickJSInterfaceTests.EveryFactoryProductHasStableIUnknown;
