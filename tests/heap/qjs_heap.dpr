@@ -2,7 +2,7 @@ program qjs_heap;
 {$APPTYPE CONSOLE}
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Winapi.Windows,
+  System.SysUtils, System.Classes, System.SyncObjs,
   QuickJS in '..\..\src\QuickJS.pas';
 
 type
@@ -21,7 +21,39 @@ begin
   Result := 42;
 end;
 
+{$IFDEF LINUX}
+var
+  OriginalManager: TMemoryManagerEx;
+  BlockBalance: Int64;
+
+function CountedGetMem(Size: NativeInt): Pointer;
+begin
+  Result := OriginalManager.GetMem(Size);
+  if Result <> nil then
+    TInterlocked.Increment(BlockBalance);
+end;
+
+function CountedAllocMem(Size: NativeInt): Pointer;
+begin
+  Result := OriginalManager.AllocMem(Size);
+  if Result <> nil then
+    TInterlocked.Increment(BlockBalance);
+end;
+
+function CountedFreeMem(P: Pointer): Integer;
+begin
+  Result := OriginalManager.FreeMem(P);
+  if (Result = 0) and (P <> nil) then
+    TInterlocked.Decrement(BlockBalance);
+end;
+{$ENDIF}
+
 function LiveBlocks: Int64;
+{$IFDEF LINUX}
+begin
+  Result := TInterlocked.Read(BlockBalance);
+end;
+{$ELSE}
 var
   state: TMemoryManagerState;
   item: TSmallBlockTypeState;
@@ -31,6 +63,7 @@ begin
   for item in state.SmallBlockTypeStates do
     Inc(Result, item.AllocatedBlockCount);
 end;
+{$ENDIF}
 
 procedure DeliveryCycle(const Ctx: IJSContext);
 var
@@ -97,15 +130,30 @@ begin
     end);
 end;
 
+{$IFDEF LINUX}
+function GetMXCSR: UInt32; cdecl; external object 'qjs_port.o' name 'qjs_get_mxcsr';
+procedure WriteThreadMXCSR(Value: PCardinal); cdecl;
+  external object 'qjs_port.o' name 'qjs_load_mxcsr';
+{$ELSE}
 // System.SetMXCSR also changes DefaultMXCSR for other threads.
 procedure WriteThreadMXCSR(Value: PCardinal);
 asm
   {$IFDEF CPUX64} LDMXCSR [RCX].DWORD {$ELSE} LDMXCSR [EAX].DWORD {$ENDIF}
 end;
+{$ENDIF}
+
+function ProcessDefaultFP: UInt32;
+begin
+  {$IFDEF LINUX}
+  Result := DefaultFPEnv;
+  {$ELSE}
+  Result := DefaultMXCSR;
+  {$ENDIF}
+end;
 
 procedure CheckHostMXCSR(Host, ProcessDefault: UInt32);
 begin
-  if (GetMXCSR <> Host) or (DefaultMXCSR <> ProcessDefault) then
+  if (GetMXCSR <> Host) or (ProcessDefaultFP <> ProcessDefault) then
     raise Exception.Create('Engine changed the caller floating-point environment');
 end;
 
@@ -122,7 +170,7 @@ var
 
 begin
   saved := GetMXCSR;
-  processDefault := DefaultMXCSR;
+  processDefault := ProcessDefaultFP;
   // Set flush-to-zero and sticky flags, preserving the caller's exception masks.
   host := (saved and $1F80) or $8022 or Rounding;
   nested := host xor $6000; // opposite rounding direction
@@ -175,6 +223,47 @@ begin
   end;
 end;
 
+{$IFDEF LINUX}
+procedure CheckLinuxFloatingPoint;
+const
+  HostRound = ferTOWARDZERO;
+  HostMask = femALLEXCEPT and not femINVALID;
+  CallbackRound = ferUPWARD;
+  CallbackMask = femALLEXCEPT and not femDIVBYZERO;
+var
+  ctx: IJSContext;
+  callback: TJSCallback;
+  savedRound, savedMask: UInt32;
+begin
+  ctx := QuickJSFactory.NewContext;
+  savedRound := FSetRound(HostRound);
+  savedMask := FSetExceptMask(HostMask);
+  try
+    callback :=
+      function(const context: IJSContext; const This: IJSValue;
+        const Args: array of IJSValue): IJSValue
+      begin
+        if (FGetRound <> HostRound) or (FGetExceptMask <> HostMask) then
+          raise Exception.Create('Callback lost x87 rounding or Delphi exception masks');
+        FSetRound(CallbackRound);
+        FSetExceptMask(CallbackMask);
+        if context.Eval('18').AsInteger <> 18 then
+          raise Exception.Create('Nested evaluation returned an unexpected result');
+        if (FGetRound <> CallbackRound) or (FGetExceptMask <> CallbackMask) then
+          raise Exception.Create('Nested evaluation changed the callback environment');
+        Result := nil;
+      end;
+    ctx.RegisterFunction('hostProbe', callback);
+    ctx.Eval('hostProbe()');
+    if (FGetRound <> HostRound) or (FGetExceptMask <> HostMask) then
+      raise Exception.Create('Engine did not restore x87 rounding and Delphi exception masks');
+  finally
+    FSetExceptMask(savedMask);
+    FSetRound(savedRound);
+  end;
+end;
+{$ENDIF}
+
 procedure Run;
 const
   WorkerCount = 4;
@@ -190,6 +279,9 @@ var
   control: Pointer;
 begin
   CheckEngineFloatingPoint($4000); // round upward on the calling thread
+  {$IFDEF LINUX}
+  CheckLinuxFloatingPoint;
+  {$ENDIF}
   FillChar(threads, SizeOf(threads), 0);
   start := TEvent.Create(nil, True, False, '');
   done := TEvent.Create(nil, True, False, '');
@@ -287,9 +379,34 @@ begin
   end;
 end;
 
+{$IFDEF LINUX}
+procedure RunWithHeapCounter;
+var
+  manager: TMemoryManagerEx;
 begin
+  GetMemoryManager(OriginalManager);
+  manager := OriginalManager;
+  // The Linux RTL reallocates existing blocks here. Allocation and release
+  // through ReallocMem are dispatched to GetMem and FreeMem by System.
+  manager.GetMem := CountedGetMem;
+  manager.AllocMem := CountedAllocMem;
+  manager.FreeMem := CountedFreeMem;
+  SetMemoryManager(manager);
   try
     Run;
+  finally
+    SetMemoryManager(OriginalManager);
+  end;
+end;
+{$ENDIF}
+
+begin
+  try
+    {$IFDEF LINUX}
+    RunWithHeapCounter;
+    {$ELSE}
+    Run;
+    {$ENDIF}
   except
     on E: Exception do
     begin

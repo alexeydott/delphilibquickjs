@@ -2,12 +2,13 @@
 """Reproducible build of the QuickJS static objects for Delphi.
 
 This standard-library script compiles the vendored engine sources plus the
-embedding layer in ports/ into COFF objects that Delphi links with {$L}.
+embedding layer in ports/ into COFF or ELF objects for Delphi's static linker.
 
     .venv/Scripts/python scripts/build.py                # win32 + win64
     .venv/Scripts/python scripts/build.py -a win64
     .venv/Scripts/python scripts/build.py --clean --repro
     .venv/Scripts/python scripts/build.py --verify-only
+    python3 scripts/build.py -a linux64 --repro          # Linux x86-64
 
 Outputs go to lib/<arch>/{quickjs2.o,qjs_port.o} and a build report with
 SHA256 hashes of every input and output goes to build/report/.
@@ -55,14 +56,24 @@ COMMON_CFLAGS = [
     "-std=c99",
     "-Werror=implicit-function-declaration",
     "-Werror=incompatible-pointer-types",
-    # keeps ___chkstk_ms out of the objects: Delphi has no libgcc
-    "-mno-stack-arg-probe",
 ]
 
 ARCH_FLAGS = {
     "win32": ["-m32", "-msse2", "-mfpmath=sse"],
     "win64": ["-m64"],
+    "linux64": ["-m64", "-fPIC", "-fvisibility=hidden"],
 }
+
+# Keeps ___chkstk_ms out of the COFF objects: Delphi has no libgcc.
+WINDOWS_CFLAGS = ["-mno-stack-arg-probe"]
+
+# Keep the port's replacements from satisfying another ELF object's libc or
+# libgcc references. Rename compiler-emitted references and definitions alike.
+ELF_PRIVATE_SYMBOLS = [
+    "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp",
+    "strcpy", "strncpy", "strcat", "strchr", "strrchr", "strstr",
+    "__udivmodti4", "__udivti3", "__divti3",
+]
 
 DEFAULT_CC_CANDIDATES = [
     r"C:\ProgramData\strawberry\c\bin\gcc.exe",
@@ -78,22 +89,6 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def force_rmtree(path: Path) -> None:
-    """Removes a tree even if it holds read-only files (git packs, ...)."""
-
-    def handler(func, name, exc):
-        try:
-            os.chmod(name, 0o700)
-            func(name)
-        except OSError:
-            pass
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=handler)
-    else:
-        shutil.rmtree(path, onerror=handler)
 
 
 def die(message: str) -> "NoReturn":
@@ -120,7 +115,7 @@ def find_cc(explicit: str | None) -> Path:
     for candidate in DEFAULT_CC_CANDIDATES:
         if Path(candidate).is_file():
             return Path(candidate)
-    die("no GCC found; install MinGW-w64 or pass --cc <path to gcc>")
+    die("no GCC found; install GCC (MinGW-w64 on Windows) or pass --cc <path to gcc>")
 
 
 def tool_for(cc: Path, name: str) -> str:
@@ -137,6 +132,18 @@ def tool_for(cc: Path, name: str) -> str:
 def tool_version(tool: str | Path) -> str:
     out = subprocess.run([str(tool), "--version"], capture_output=True, text=True)
     return (out.stdout.splitlines() or ["unknown"])[0].strip()
+
+
+def check_compiler_target(cc: Path, archs: list[str]) -> None:
+    result = subprocess.run([str(cc), "-dumpmachine"], capture_output=True, text=True)
+    target = result.stdout.strip()
+    if result.returncode or not target:
+        die(f"cannot determine the target of {cc}: {result.stderr.strip()}")
+    for arch in archs:
+        supported = (target.startswith("x86_64-") and "-linux-" in target
+                     if arch == "linux64" else "-mingw32" in target)
+        if not supported:
+            die(f"{cc} targets {target} and cannot build {arch}; select the matching GCC toolchain")
 
 
 def supports_m32(cc: Path) -> bool:
@@ -190,8 +197,20 @@ def output_names(mode: str) -> list[str]:
     return [*engine, "qjs_port.o"]
 
 
+def clean_targets(out_root: Path, archs: list[str]) -> None:
+    names = sorted(set(output_names("amalgam") + output_names("split")))
+    for arch in archs:
+        for directory in (BUILD / arch, out_root / arch):
+            for name in names:
+                (directory / name).unlink(missing_ok=True)
+
+
+def target_cflags(arch: str) -> list[str]:
+    return [*ARCH_FLAGS[arch], *COMMON_CFLAGS, *(WINDOWS_CFLAGS if arch != "linux64" else [])]
+
+
 def engine_cmd(cc: Path, arch: str, src: Path, out: Path, extra: list[str]) -> list[str]:
-    return ([str(cc), *ARCH_FLAGS[arch], *COMMON_CFLAGS, *ENGINE_DEFS,
+    return ([str(cc), *target_cflags(arch), *ENGINE_DEFS,
              version_flag(),
              f"-ffile-prefix-map={ROOT}=.",
              *extra,
@@ -201,7 +220,7 @@ def engine_cmd(cc: Path, arch: str, src: Path, out: Path, extra: list[str]) -> l
 
 
 def port_cmd(cc: Path, arch: str, out: Path, extra: list[str]) -> list[str]:
-    return ([str(cc), *ARCH_FLAGS[arch], *COMMON_CFLAGS, version_flag(),
+    return ([str(cc), *target_cflags(arch), version_flag(),
              f"-ffile-prefix-map={ROOT}=.", *extra, f"-I{VENDOR}", f"-I{PORT}",
              "-c", str(PORT / "qjs_port.c"), "-o", str(out)])
 
@@ -259,14 +278,19 @@ def compile_target(cc: Path, arch: str, mode: str, out_root: Path,
             fut.result()
 
     for obj in [*engine_objects, objdir / "qjs_port.o"]:
-        export_coff_section_bases(obj, cc, verbose)
+        if arch == "linux64":
+            aliases = [f"--redefine-sym={name}=qjs_port_{name}" for name in ELF_PRIVATE_SYMBOLS]
+            run([tool_for(cc, "objcopy"), *aliases, str(obj)], verbose)
+        else:
+            export_coff_section_bases(obj, cc, verbose)
 
     dest = out_root / arch
     dest.mkdir(parents=True, exist_ok=True)
     if mode == "amalgam":
-        machine = "i386pe" if arch == "win32" else "i386pep"
+        machine = {"win32": "i386pe", "win64": "i386pep", "linux64": "elf_x86_64"}[arch]
+        linker_flags = [] if arch == "linux64" else ["--no-insert-timestamp"]
         combined = objdir / "quickjs2.o"
-        run([tool_for(cc, "ld"), "-m", machine, "-r", "--no-insert-timestamp",
+        run([tool_for(cc, "ld"), "-m", machine, "-r", *linker_flags,
              "-o", str(combined), *(str(obj) for obj in engine_objects)], verbose)
         engine_objects = [combined]
     for obj in [*engine_objects, objdir / "qjs_port.o"]:
@@ -286,12 +310,19 @@ def verify(dest: Path, arch: str, cc: Path, mode: str) -> list[str]:
     to do with the real Delphi link.
     """
     nm = tool_for(cc, "nm")
+    objdump = tool_for(cc, "objdump")
+    expected_format = {"win32": "pe-i386", "win64": "pe-x86-64", "linux64": "elf64-x86-64"}[arch]
     defined: set[str] = set()
     undefined: set[str] = set()
     for name in output_names(mode):
         obj = dest / name
         if not obj.is_file():
             die(f"missing object: {obj}")
+        layout = subprocess.check_output([objdump, "-f", str(obj)], text=True,
+                                          env={**os.environ, "LC_ALL": "C"})
+        if (f"file format {expected_format}\n" not in layout
+                or (arch == "linux64" and "HAS_RELOC" not in layout)):
+            die(f"{obj} must be a relocatable {expected_format} object")
         res = subprocess.run([nm, "-g", str(obj)], capture_output=True, text=True)
         if res.returncode or not res.stdout.strip():
             die(f"cannot read symbols from {obj}: {res.stderr.strip()}")
@@ -304,6 +335,12 @@ def verify(dest: Path, arch: str, cc: Path, mode: str) -> list[str]:
                 undefined.add(name)
             else:
                 defined.add(name)
+    if arch == "linux64":
+        # The final ELF linker supplies the GOT used by position-independent code.
+        undefined.discard("_GLOBAL_OFFSET_TABLE_")
+        public_port_symbols = sorted((defined | undefined) & set(ELF_PRIVATE_SYMBOLS))
+        if public_port_symbols:
+            die(f"{arch}: unqualified port symbols: {', '.join(public_port_symbols)}")
     missing = sorted(undefined - defined)
     if missing:
         print(f"{arch}: unresolved symbols: {', '.join(missing)}")
@@ -317,7 +354,7 @@ def verify(dest: Path, arch: str, cc: Path, mode: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def collect_inputs() -> list[dict]:
-    files = sorted({*(VENDOR / src for src in ENGINE_SOURCES), VENDOR / "VERSION",
+    files = sorted({Path(__file__).resolve(), *(VENDOR / src for src in ENGINE_SOURCES), VENDOR / "VERSION",
                     *VENDOR.glob("*.h"), *(VENDOR / "storage").rglob("*.h"),
                     VENDOR / "storage/quickjs-storage.c", *PORT.glob("*.c"), *PORT.glob("*.h")})
     return [{"path": str(p.relative_to(ROOT)).replace("\\", "/"), "sha256": sha256(p)}
@@ -344,6 +381,7 @@ def write_report(cc: Path, targets: dict[str, Path], symbols: dict[str, list[str
         "mode": mode,
         "flags": {
             "common": COMMON_CFLAGS,
+            "windows": WINDOWS_CFLAGS,
             "engine_defs": ENGINE_DEFS,
             "arch": ARCH_FLAGS,
             "extra": extra,
@@ -352,7 +390,7 @@ def write_report(cc: Path, targets: dict[str, Path], symbols: dict[str, list[str
         "outputs": outputs,
         "unresolved_symbols": symbols,
     }
-    path = REPORT / "build-report.json"
+    path = REPORT / ("build-report-linux64.json" if "linux64" in targets else "build-report.json")
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -364,15 +402,16 @@ def write_report(cc: Path, targets: dict[str, Path], symbols: dict[str, list[str
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-a", "--arch", default="win32,win64",
-                    help="comma separated targets (default: win32,win64)")
+    default_archs = "linux64" if sys.platform.startswith("linux") else "win32,win64"
+    ap.add_argument("-a", "--arch", default=default_archs,
+                    help=f"comma separated targets from {', '.join(ARCH_FLAGS)} (default: %(default)s)")
     ap.add_argument("-m", "--mode", default="amalgam", choices=["amalgam", "split"])
     ap.add_argument("--cc", default=None, help="C compiler to use")
     ap.add_argument("-o", "--out", default="lib", help="output root (default: lib)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     # Older invocations accepted this unused switch. The host port is required.
     ap.add_argument("--no-port", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--clean", action="store_true", help="remove build/ and lib/ first")
+    ap.add_argument("--clean", action="store_true", help="remove existing objects for the selected targets first")
     ap.add_argument("--verify", action="store_true", default=True,
                     help="check that no symbol stays unresolved (default)")
     ap.add_argument("--no-verify", dest="verify", action="store_false")
@@ -387,22 +426,20 @@ def main() -> int:
     print(f"compiler: {cc}")
     print(f"          {tool_version(cc)}")
 
-    out_root = Path(args.out) if Path(args.out).is_absolute() else ROOT / args.out
-
-    if args.clean:
-        for path in (BUILD, out_root):
-            if path.exists():
-                force_rmtree(path)
-                print(f"removed {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
-
-    check_vendor()
-
     archs = [a.strip() for a in args.arch.split(",") if a.strip()]
     if not archs:
         die("at least one architecture is required")
     for arch in archs:
         if arch not in ARCH_FLAGS:
-            die(f"unknown arch {arch} (expected win32 or win64)")
+            die(f"unknown arch {arch} (expected {', '.join(ARCH_FLAGS)})")
+    check_compiler_target(cc, archs)
+
+    out_root = Path(args.out) if Path(args.out).is_absolute() else ROOT / args.out
+
+    if args.clean:
+        clean_targets(out_root, archs)
+
+    check_vendor()
 
     if args.verify_only:
         symbols = {arch: verify(out_root / arch, arch, cc, args.mode) for arch in archs}

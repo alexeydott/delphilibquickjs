@@ -1,4 +1,4 @@
-# build scratch and generated sources (scripts/build.py --clean removes them)
+# Build scratch, test outputs and generated sources
 build/
 
 # Delphi compiler output

@@ -7,7 +7,7 @@ binding checkout and `$project` to the directory containing the copied files.
 
 ## Delphi command line
 
-From PowerShell, use the matching compiler and object directory for each target.
+From PowerShell, use the matching compiler and object directory for each Windows target.
 
 ```powershell
 $quickjs = 'D:\projects\externals\DelphiLIBQuickJS'
@@ -23,6 +23,24 @@ try {
       "-E$out" "-N$dcu" qjs_debugger.dpr
     if ($LASTEXITCODE -ne 0) { throw "Win$bits compile failed" }
   }
+} finally { Pop-Location }
+```
+
+For Linux x86-64, use `dcclinux64.exe` with the Linux SDK library directories.
+Set `$sdkLib` to their Windows paths separated by semicolons.
+
+```powershell
+$sdkLib = 'D:\SDKs\Linux\lib\x86_64-linux-gnu'
+Push-Location -LiteralPath $project
+try {
+  $out = Join-Path $project 'dcclinux64'
+  $dcu = Join-Path $out 'dcu'
+  New-Item -ItemType Directory -Force $dcu | Out-Null
+  & "$bds\bin\dcclinux64.exe" -B "-U$quickjs\src" "-O$quickjs\lib\linux64" `
+    "-E$out" "-N$dcu" "--libpath:${sdkLib};$bds\lib\linux64\release" qjs_debugger.dpr
+  if ($LASTEXITCODE -ne 0) { throw 'Linux64 compile failed' }
+  wsl.exe --cd "$out" --exec ./qjs_debugger
+  if ($LASTEXITCODE -ne 0) { throw 'Linux64 execution failed' }
 } finally { Pop-Location }
 ```
 

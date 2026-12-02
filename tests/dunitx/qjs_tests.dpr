@@ -12,6 +12,7 @@ uses
   QuickJS in '..\..\src\QuickJS.pas',
   QuickJS.DebuggerTests in '..\QuickJS.DebuggerTests.pas',
   QuickJS.InterfaceTests in '..\QuickJS.InterfaceTests.pas',
+  QuickJS.TestThreads in '..\QuickJS.TestThreads.pas',
   QuickJS.ThreadTests in '..\QuickJS.ThreadTests.pas',
   QuickJS.Tests in '..\QuickJS.Tests.pas';
 

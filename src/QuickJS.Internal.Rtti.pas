@@ -186,7 +186,7 @@ begin
   def.class_name := 'DelphiObject';
   def.finalizer := RttiFinalizer;
   if JS_IsRegisteredClass(Ctx.Runtime.Handle, RttiClassId) = 0 then
-    if JS_NewClass(Ctx.Runtime.Handle, RttiClassId, def) < 0 then
+    if JS_NewClass(Ctx.Runtime.Handle, RttiClassId, @def) < 0 then
       raise EQuickJS.Create('Cannot register the DelphiObject class');
   obj := Ctx.NewObject;
   try

@@ -87,7 +87,7 @@ type
     [Test]
     procedure Math_PreservesSignedZero;
     [Test]
-    procedure Clock_UsesWindowsTimezone;
+    procedure Clock_UsesHostTimezone;
     [Test]
     procedure Finalizer_RejectsNonFunction;
     [Test]
@@ -273,14 +273,18 @@ begin
   FCtx.FreeValue(v);
 end;
 
-procedure TQuickJSTests.Clock_UsesWindowsTimezone;
+procedure TQuickJSTests.Clock_UsesHostTimezone;
 var
-  utc, local: TDateTime;
+  Month: Integer;
+  UTC, Local: TDateTime;
 begin
-  utc := EncodeDate(2024, 7, 1);
-  local := TTimeZone.Local.ToLocalTime(utc);
-  Assert.AreEqual(Integer(Round((utc - local) * MinsPerDay)),
-    EvalInt('new Date(Date.UTC(2024,6,1)).getTimezoneOffset()'));
+  for Month in [1, 7] do
+  begin
+    UTC := EncodeDate(2024, Month, 1);
+    Local := TTimeZone.Local.ToLocalTime(UTC);
+    Assert.AreEqual(Integer(Round((UTC - Local) * MinsPerDay)),
+      EvalInt(Format('new Date(Date.UTC(2024,%d,1)).getTimezoneOffset()', [Month - 1])));
+  end;
 end;
 
 procedure TQuickJSTests.Finalizer_RejectsNonFunction;

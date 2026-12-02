@@ -14,7 +14,6 @@ interface
 
 uses
   System.SysUtils,
-  Winapi.Windows,
   System.Generics.Collections,
   QuickJS.Types,
   QuickJS.Internal.Api,
@@ -745,7 +744,7 @@ end;
 constructor TJSRuntime.Create;
 begin
   inherited Create;
-  FOwnerThread := GetCurrentThreadId;
+  FOwnerThread := QuickJSThreadId;
   AcquireRuntimePort;
   FPortAcquired := True;
   FHandle := JS_NewRuntime;
@@ -786,7 +785,7 @@ end;
 
 function TJSRuntime.GetHandle: PJSRuntime;
 begin
-  if FOwnerThread <> GetCurrentThreadId then
+  if FOwnerThread <> QuickJSThreadId then
     raise EQuickJS.Create('QuickJS runtime accessed from another thread');
   Result := FHandle;
 end;

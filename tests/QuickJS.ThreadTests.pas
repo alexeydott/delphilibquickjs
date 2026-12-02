@@ -28,8 +28,8 @@ type
 implementation
 
 uses
-  System.Classes, System.SyncObjs, Winapi.Windows,
-  QuickJS, QuickJS.Internal.Platform;
+  System.Classes, System.SyncObjs,
+  QuickJS, QuickJS.Internal.Platform, QuickJS.TestThreads;
 
 const
   WorkerCount = 4;
@@ -95,8 +95,7 @@ begin
     start.SetEvent;
     for i := 0 to High(workers) do
     begin
-      Assert.AreEqual(Cardinal(WAIT_OBJECT_0),
-        WaitForSingleObject(workers[i].Handle, 30000), 'worker completed');
+      Assert.IsTrue(WaitForTestThread(workers[i], 30000), 'worker completed');
       if workers[i].FatalException <> nil then
         Assert.Fail(Exception(workers[i].FatalException).Message);
     end;
@@ -269,7 +268,7 @@ begin
     try
       Assert.IsTrue(ready.WaitFor(5000) = wrSignaled);
       (ctx as IJSPromiseContext).CloseDeliveries;
-      Assert.AreEqual(Cardinal(WAIT_OBJECT_0), WaitForSingleObject(waiter.Handle, 5000));
+      Assert.IsTrue(WaitForTestThread(waiter, 5000));
       Assert.IsFalse(signaled);
       Assert.IsTrue(waiter.FatalException = nil);
     finally

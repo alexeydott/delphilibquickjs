@@ -1,4 +1,4 @@
-/// <summary>Reference-counted Delphi interfaces for QuickJS on Windows.</summary>
+/// <summary>Reference-counted Delphi interfaces for QuickJS on Windows and Linux x86-64.</summary>
 /// <remarks>Managed values retain their context. Contexts retain their runtime.
 /// A shared runtime executes JavaScript only inside IJSSharedContext.Execute.</remarks>
 unit QuickJS;
@@ -279,7 +279,7 @@ type
   /// <summary>Optional file-backed DyBase storage for trusted scripts in this context.</summary>
   IJSStorage = interface(IUnknown)
     ['{7F737BF8-9407-4B8D-9F7C-636637D14847}']
-    /// <summary>Loads dybase.dll beside the executable and enables import from "storage". Repeated calls are safe.</summary>
+    /// <summary>Loads the platform's DyBase library beside the executable and enables import from "storage". Repeated calls are safe.</summary>
     procedure Install;
   end;
 
@@ -647,7 +647,13 @@ function QuickJSFactory: IJSFactory;
 implementation
 
 uses
-  System.SyncObjs, System.Generics.Collections, Winapi.Windows, QuickJS.Internal.Api,
+  System.Classes, System.SyncObjs, System.Generics.Collections,
+  {$IFDEF MSWINDOWS}
+  Winapi.Windows,
+  {$ELSE}
+  Posix.Dlfcn, Posix.Limits, Posix.Unistd,
+  {$ENDIF}
+  QuickJS.Internal.Api,
   QuickJS.Internal.Context, QuickJS.Internal.Platform,
   QuickJS.Internal.Debugger, QuickJS.Internal.Rtti;
 
@@ -803,7 +809,7 @@ type
     FKeepPort: IInterface;
     FPumping, FPreferNative: Boolean;
     FOwner: TThreadID;
-    FActive: Integer; // TInterlocked's 32-bit slot holds the bits of a Windows thread ID.
+    FActive: TThreadID;
     FDepth: Integer;
     FShared: Boolean;
     constructor Create(Shared: Boolean);
@@ -905,7 +911,7 @@ type
     FOnPosition: TJSDebugPositionEvent;
     FOnStop: TJSDebugStopEvent;
     FStopId: UInt64;
-    FStopThread: Integer;
+    FStopThread: TThreadID;
     FDispatchingPosition: Boolean;
     FCurrentPosition: TJSDebugPosition;
     procedure SourceCompiled(SourceId: UInt64; const FileName: string;
@@ -1002,16 +1008,16 @@ procedure TEngineGuardState.Enter(Runtime: TManagedRuntime; Mode: TAccessMode; c
 var
   thread: TThreadID;
 begin
-  thread := GetCurrentThreadId;
+  thread := QuickJSThreadId;
   if Mode = amCall then
-    if (Runtime.FShared and (TInterlocked.CompareExchange(Runtime.FActive, 0, 0) <> Integer(thread))) or
+    if (Runtime.FShared and (TInterlocked.CompareExchange(Runtime.FActive, 0, 0) <> thread)) or
        (not Runtime.FShared and (Runtime.FOwner <> thread)) then
       raise EQuickJS.Create('QuickJS call outside its owning thread or shared Execute');
   TMonitor.Enter(Runtime);
   if Runtime.FDepth = 0 then
   begin
     Runtime.FNative.BindThread(thread);
-    TInterlocked.Exchange(Runtime.FActive, Integer(thread));
+    TInterlocked.Exchange(Runtime.FActive, thread);
   end;
   FKeep := Keep;
   Inc(Runtime.FDepth);
@@ -1073,7 +1079,7 @@ var
   fp: TQJSFloatingPointScope;
 begin
   inherited Create;
-  FOwner := GetCurrentThreadId;
+  FOwner := QuickJSThreadId;
   FShared := Shared;
   FPort := TDeliveryPort.Create;
   FKeepPort := FPort;
@@ -1093,7 +1099,7 @@ var
 begin
   fp.EnterEngine;
   try
-    if FNative <> nil then FNative.BindThread(GetCurrentThreadId);
+    if FNative <> nil then FNative.BindThread(QuickJSThreadId);
     FNativeOwner := nil;
   finally
     fp.Leave;
@@ -1444,7 +1450,7 @@ var
   started, elapsed: UInt64;
   remaining: Cardinal;
 begin
-  started := GetTickCount64;
+  started := TThread.GetTickCount64;
   remaining := TimeoutMs;
   repeat
     TMonitor.Enter(FPort);
@@ -1454,9 +1460,9 @@ begin
     finally
       TMonitor.Exit(FPort);
     end;
-    if TimeoutMs <> INFINITE then
+    if TimeoutMs <> System.INFINITE then
     begin
-      elapsed := GetTickCount64 - started;
+      elapsed := TThread.GetTickCount64 - started;
       if elapsed >= TimeoutMs then Exit(False);
       remaining := TimeoutMs - Cardinal(elapsed);
     end;
@@ -1601,32 +1607,76 @@ end;
 
 var
   StorageLoaderLock: TObject;
-  StorageLibrary: HMODULE;
+  StorageLibrary: NativeUInt;
 
 function StorageExport(Module: NativeUInt; Symbol: PAnsiChar): Pointer; cdecl;
 begin
+  {$IFDEF MSWINDOWS}
   Result := GetProcAddress(Module, Symbol);
+  {$ELSE}
+  Result := dlsym(Module, Symbol);
+  {$ENDIF}
 end;
 
+procedure UnloadStorageLibrary(Module: NativeUInt);
+begin
+  {$IFDEF MSWINDOWS}
+  FreeLibrary(Module);
+  {$ELSE}
+  dlclose(Module);
+  {$ENDIF}
+end;
+
+{$IFDEF LINUX}
+function StorageBackendPath: UTF8String;
+var
+  buffer: array[0..PATH_MAX - 1] of AnsiChar;
+  len: NativeInt;
+begin
+  // Use the kernel's executable path, preserving the actual path bytes.
+  len := readlink('/proc/self/exe', @buffer[0], SizeOf(buffer));
+  if (len <= 0) or (len >= SizeOf(buffer)) or (buffer[0] <> '/') then
+    raise EQuickJS.Create('Cannot locate the executable directory for QuickJS Storage');
+  while buffer[len - 1] <> '/' do
+    Dec(len);
+  SetString(Result, PAnsiChar(@buffer[0]), len);
+  Result := Result + 'libdybase.so';
+end;
+{$ENDIF}
+
 procedure TManagedContext.Install;
+{$IFDEF MSWINDOWS}
 const
   LoadLibrarySearchSystem32 = $00000800;
+{$ENDIF}
 var
   guard: TEngineGuard;
-  module: HMODULE;
+  module: NativeUInt;
   path: string;
+  {$IFDEF LINUX}
+  pathUtf8: UTF8String;
+  {$ENDIF}
 begin
   guard.Enter(FRuntime, amCall, Self);
   TMonitor.Enter(StorageLoaderLock);
   try
     if StorageLibrary = 0 then
     begin
+      {$IFDEF MSWINDOWS}
       path := ExtractFilePath(ParamStr(0)) + 'dybase.dll';
       module := LoadLibraryEx(PChar(path), 0, LoadLibrarySearchSystem32);
       if module = 0 then RaiseLastOSError;
+      {$ELSE}
+      pathUtf8 := StorageBackendPath;
+      path := UTF8ToString(pathUtf8);
+      module := dlopen(PAnsiChar(pathUtf8), RTLD_NOW or RTLD_LOCAL);
+      if module = 0 then
+        raise EQuickJS.CreateFmt('Cannot load QuickJS Storage backend %s: %s',
+          [path, UTF8ToString(dlerror)]);
+      {$ENDIF}
       if JS_BindStorageBackend(module, StorageExport) < 0 then
       begin
-        FreeLibrary(module);
+        UnloadStorageLibrary(module);
         raise EQuickJS.Create('Incompatible QuickJS Storage backend: ' + path);
       end;
       StorageLibrary := module;
@@ -2597,7 +2647,7 @@ begin
   stop.Reason := jdrPosition;
   FCurrentPosition := stop.Position;
   FDispatchingPosition := True;
-  TInterlocked.Exchange(FStopThread, Integer(GetCurrentThreadId));
+  TInterlocked.Exchange(FStopThread, QuickJSThreadId);
   try
     step := False;
     if Assigned(onPosition) then
@@ -2632,7 +2682,7 @@ end;
 
 procedure TManagedDebugger.RequireStop(StopId: UInt64);
 begin
-  if (TInterlocked.CompareExchange(FStopThread, 0, 0) <> Integer(GetCurrentThreadId)) or
+  if (TInterlocked.CompareExchange(FStopThread, 0, 0) <> QuickJSThreadId) or
      (StopId = 0) or (StopId <> FStopId) then
     raise EQuickJS.Create('The debugger stop is unavailable on this thread');
 end;
@@ -2942,6 +2992,6 @@ initialization
 
 finalization
   StorageLoaderLock.Free;
-  if StorageLibrary <> 0 then FreeLibrary(StorageLibrary);
+  if StorageLibrary <> 0 then UnloadStorageLibrary(StorageLibrary);
 
 end.

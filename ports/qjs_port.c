@@ -2,7 +2,7 @@
  * qjs_port.c - platform layer that lets the statically compiled QuickJS
  * objects link into a Delphi executable without any C import library.
  *
- * The QuickJS translation units are linked into one COFF object; the
+ * The QuickJS translation units are linked into one native object; the
  * only external symbols it may still reference are the ones defined here:
  *
  *   pas_malloc / pas_free / pas_realloc / pas_malloc_usable_size
@@ -16,7 +16,7 @@
  *   strncpy/strcat/strchr/strrchr/strstr
  *        - small self contained implementations (no CRT dependency).
  *   strtod/snprintf/printf/math functions
- *        - resolved during port initialization from the host C runtime (ucrtbase/msvcrt) when
+ *        - resolved during port initialization from the host C runtime when
  *          the host supplies QjsSymbolFn; otherwise portable fallbacks.
  *   gettimeofday, exit, abort
  *        - routed to the host callbacks.
@@ -36,6 +36,20 @@
 #include "quickjs.h"
 
 void qjs_port_exit(int code);
+
+#if defined(__linux__) && defined(__x86_64__)
+uint32_t qjs_get_mxcsr(void)
+{
+    uint32_t value;
+    __asm__ volatile("stmxcsr %0" : "=m"(value));
+    return value;
+}
+
+void qjs_load_mxcsr(const uint32_t *value)
+{
+    __asm__ volatile("ldmxcsr %0" : : "m"(*value));
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* host table                                                          */

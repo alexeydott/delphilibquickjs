@@ -1,9 +1,11 @@
-"""Build the optional DyBase DLL with the Visual Studio C++ toolchain."""
+"""Build the optional DyBase backend for Windows or Linux x86-64."""
 import argparse
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -75,13 +77,43 @@ def build(arch, reference=None):
     print(destination)
 
 
+def build_linux64():
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        raise SystemExit("Build the linux64 backend on Linux x86-64, including WSL")
+    destination = ROOT / "lib" / "linux64" / "libdybase.so"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        work = Path(tmp)
+        exports = work / "dybase.exports"
+        exports.write_text("{ global: dybase_*; hashtable_*; local: *; };\n", encoding="ascii")
+        library = work / destination.name
+        subprocess.run([
+            *shlex.split(os.environ.get("CXX") or "g++"),
+            "-std=c++11", "-m64", "-O2", "-DNDEBUG", "-fPIC", "-shared", "-pthread",
+            # Use the POSIX scanf ABI and retain the lseek64 declaration.
+            "-U_GNU_SOURCE", "-D_DEFAULT_SOURCE", "-D_LARGEFILE64_SOURCE",
+            "-I" + str(SOURCE / "include"),
+            *[str(SOURCE / "src" / (unit + ".cpp")) for unit in UNITS],
+            "-Wl,-z,defs", "-Wl,-soname," + destination.name,
+            "-Xlinker", "--version-script=" + str(exports), "-o", str(library),
+        ], check=True)
+        library.replace(destination)
+    print(destination)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-a", "--arch", choices=["win32", "win64"])
+    parser.add_argument("-a", "--arch", choices=["win32", "win64", "linux64"])
     parser.add_argument("--reference-archive", type=Path,
                         help="build and test original DyBase 0.21 from this ZIP")
     options = parser.parse_args()
-    selection = options.arch
+    default_targets = ["linux64"] if sys.platform == "linux" else ["win32", "win64"]
+    targets = [options.arch] if options.arch else default_targets
+    if options.reference_archive and "linux64" in targets:
+        parser.error("--reference-archive is available only for Windows targets")
     reference = extract_reference(options.reference_archive) if options.reference_archive else None
-    for target in ([selection] if selection else ["win32", "win64"]):
-        build(target, reference)
+    for target in targets:
+        if target == "linux64":
+            build_linux64()
+        else:
+            build(target, reference)

@@ -2,7 +2,9 @@ program qjs_storage;
 {$APPTYPE CONSOLE}
 
 uses
-  System.SysUtils, System.IOUtils, System.Classes, System.SyncObjs, Winapi.Windows, QuickJS in '..\..\src\QuickJS.pas';
+  System.SysUtils, System.IOUtils, System.Classes, System.SyncObjs,
+  QuickJS in '..\..\src\QuickJS.pas',
+  QuickJS.TestThreads in '..\QuickJS.TestThreads.pas';
 
 function NewContext(const FileName: string): IJSContext;
 var
@@ -173,7 +175,7 @@ begin
     gate.SetEvent;
     for i := Low(workers) to High(workers) do
     begin
-      if WaitForSingleObject(workers[i].Handle, 30000) <> WAIT_OBJECT_0 then
+      if not WaitForTestThread(workers[i], 30000) then
         raise Exception.Create('Storage worker timeout');
       if workers[i].FatalException <> nil then
         raise Exception.Create(Exception(workers[i].FatalException).Message);

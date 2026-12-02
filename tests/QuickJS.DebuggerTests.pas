@@ -51,7 +51,7 @@ type
 implementation
 
 uses
-  System.Classes, System.SysUtils, Winapi.Windows;
+  System.Classes, System.SysUtils, QuickJS.TestThreads;
 
 const
   PositionsJS =
@@ -816,7 +816,7 @@ var
   Worker: TThread;
   FirstStop, CheckedStop: UInt64;
   ForeignError: string;
-  ForeignWait: Cardinal;
+  ForeignFinished: Boolean;
   Stops: Integer;
   Started: Boolean;
   Value: IJSValue;
@@ -824,7 +824,7 @@ begin
   FirstStop := 0;
   Stops := 0;
   Started := False;
-  ForeignWait := WAIT_FAILED;
+  ForeignFinished := False;
   Worker := TThread.CreateAnonymousThread(procedure
     begin
       try
@@ -844,7 +844,7 @@ begin
           FirstStop := Stop.Id;
           Worker.Start;
           Started := True;
-          ForeignWait := WaitForSingleObject(Worker.Handle, 5000);
+          ForeignFinished := WaitForTestThread(Worker, 5000);
           Value := Sender.EvaluateInFrame(Stop.Id, 0, 'x');
           CheckBindingError(procedure
             begin FDebugger.EvaluateInFrame(FirstStop, -1, 'x'); end);
@@ -866,7 +866,7 @@ begin
       'lifecycle.js').AsInteger);
     CheckCallbacks;
     Assert.AreEqual(2, Stops);
-    Assert.AreEqual(Cardinal(WAIT_OBJECT_0), ForeignWait);
+    Assert.IsTrue(ForeignFinished);
     Assert.IsTrue(Worker.FatalException = nil);
     Assert.IsTrue(ForeignError <> '');
     CheckBindingError(procedure

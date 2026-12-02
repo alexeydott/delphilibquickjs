@@ -49,7 +49,7 @@ type
 implementation
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Winapi.Windows, QuickJS;
+  System.SysUtils, System.Classes, System.SyncObjs, QuickJS, QuickJS.TestThreads;
 
 type
   THostModel = class
@@ -688,7 +688,7 @@ begin
   worker.FreeOnTerminate := False;
   try
     worker.Start;
-    Assert.AreEqual(Cardinal(WAIT_OBJECT_0), WaitForSingleObject(worker.Handle, 10000));
+    Assert.IsTrue(WaitForTestThread(worker, 10000));
     Assert.IsTrue(worker.FatalException = nil);
     Assert.AreEqual(1, released);
   finally
@@ -845,10 +845,10 @@ procedure TQuickJSInterfaceTests.ForeignDebuggerControlsWakePausedScript;
         begin
           if reachedLine.WaitFor(5000) <> wrSignaled then
             raise Exception.Create('Line hook timed out');
-          deadline := GetTickCount64 + 5000;
+          deadline := TThread.GetTickCount64 + 5000;
           while not debugger.Paused do
           begin
-            if GetTickCount64 >= deadline then raise Exception.Create('Pause timed out');
+            if TThread.GetTickCount64 >= deadline then raise Exception.Create('Pause timed out');
             TThread.Yield;
           end;
           if Interrupt then debugger.Abort else debugger.Resume;
@@ -862,7 +862,7 @@ procedure TQuickJSInterfaceTests.ForeignDebuggerControlsWakePausedScript;
         except
           on E: EQuickJSScript do reason := E.Message;
         end;
-        Assert.AreEqual(Cardinal(WAIT_OBJECT_0), WaitForSingleObject(worker.Handle, 10000));
+        Assert.IsTrue(WaitForTestThread(worker, 10000));
         Assert.IsTrue(worker.FatalException = nil);
         Assert.IsFalse(debugger.PausedByTimeout);
         if Interrupt then Assert.IsTrue(reason.Contains('interrupted'))

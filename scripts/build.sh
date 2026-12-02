@@ -6,7 +6,7 @@
 # is exactly one implementation to test; this wrapper just finds a Python
 # interpreter and forwards every argument.  All options of build.py work:
 #
-#   scripts/build.sh                     # win32 + win64
+#   scripts/build.sh                     # Linux64 on Linux, Win32 + Win64 on Windows
 #   scripts/build.sh -a win64 -v         # one target, verbose
 #   scripts/build.sh --clean --repro     # from scratch, reproducible
 #   scripts/build.sh --help              # full option list
@@ -18,9 +18,10 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(dirname "$here")
 
+host=$(uname -s)
 if [ -n "${QJS_PYTHON:-}" ]; then
   py=$QJS_PYTHON
-elif [ -x "$root/.venv/Scripts/python.exe" ]; then
+elif [ "$host" != Linux ] && [ -x "$root/.venv/Scripts/python.exe" ]; then
   py=$root/.venv/Scripts/python.exe
 elif [ -x "$root/.venv/bin/python" ]; then
   py=$root/.venv/bin/python

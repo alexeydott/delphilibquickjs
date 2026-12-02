@@ -1,8 +1,9 @@
 # Examples
 
 These programs link the static QuickJS engine and use the Delphi interface API
-from `QuickJS.pas`. Each project sits two directories below the repository root because `src/quickjs.objects.inc` resolves the object files as
-`..\..\lib\<arch>\...`.
+from `QuickJS.pas`. The Windows object paths in `src/quickjs.objects.inc` match
+the layout of these projects. On Linux64, set the compiler's object search
+path to `lib/linux64`. See the [debugger example](debugger/) for the Linux build.
 
 ## Build and run
 

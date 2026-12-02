@@ -1,5 +1,5 @@
 program qjs_smoke;
-{ smoke test for the QuickJS Delphi binding: runs on Win32 and Win64 }
+{ smoke test for the QuickJS Delphi binding: Win32, Win64 and Linux64 }
 {$APPTYPE CONSOLE}
 
 uses

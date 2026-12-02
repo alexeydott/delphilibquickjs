@@ -4,11 +4,11 @@
 /// </summary>
 /// <remarks>
 ///   ports/qjs_port.c is the only C file that talks to the outside world and
-///   it does so exclusively through the callbacks declared here.  The host uses the
-///   Delphi RTL and the Windows API.
+///   it does so through the callbacks declared here. The host uses the Delphi
+///   RTL and the target operating system.
 ///
 ///   The port resolves number formatting, parsing and math functions in the
-///   installed Windows CRT at initialization. No CRT import library is required.
+///   installed C and math libraries at initialization.
 /// </remarks>
 unit QuickJS.Internal.Platform;
 
@@ -17,18 +17,32 @@ interface
 uses
   System.SysUtils,
   System.Classes,
-  QuickJS.Types,
-  Winapi.Windows;
+  QuickJS.Types;
 
 type
+  {$IFDEF LINUX}
+  /// <summary>Storage for the glibc x86-64 floating-point environment and Delphi's thread-local exception mask.</summary>
+  TQJSFloatingPointState = record
+    /// <summary>Opaque glibc fenv_t, with alignment for the native C ABI.</summary>
+    Environment: array[0..3] of UInt64;
+    /// <summary>Exception mask maintained separately by the Delphi Linux RTL.</summary>
+    ExceptionMask: UInt32;
+  end;
+  {$ELSE}
+  /// <summary>Complete SSE floating-point control and status word.</summary>
+  TQJSFloatingPointState = UInt32;
+  {$ENDIF}
+  /// <summary>Address of the state saved by an active floating-point scope.</summary>
+  PQJSFloatingPointState = ^TQJSFloatingPointState;
+
   /// <summary>Thread-local transition between Delphi and ECMAScript floating-point state. Pair each entry with Leave in finally.</summary>
   TQJSFloatingPointScope = record
   private
-    FPreviousHost: PCardinal;
-    FSaved: UInt32;
+    FPreviousHost: PQJSFloatingPointState;
+    FSaved: TQJSFloatingPointState;
     FChanged: Boolean;
   public
-    /// <summary>Enters IEEE binary64 arithmetic and retains the caller's complete MXCSR for Delphi callbacks.</summary>
+    /// <summary>Enters IEEE binary64 arithmetic and retains the caller's floating-point state for Delphi callbacks.</summary>
     procedure EnterEngine;
     /// <summary>Restores the calling Delphi thread's floating-point environment for a host callback.</summary>
     procedure EnterHost;
@@ -104,9 +118,8 @@ const
   /// <summary>Native error severity, corresponding to llError.</summary>
   QJS_LOG_ERROR = 3;
 
-  /// <summary>Number of 100-nanosecond FILETIME ticks from 1601-01-01 UTC to the Unix epoch.</summary>
-  FILETIME_UNIX_EPOCH = Int64(116444736000000000);
-
+/// <summary>Returns the native identifier of the calling thread at its platform width.</summary>
+function QuickJSThreadId: TThreadID;
 /// <summary>Atomically replaces the process-wide Delphi log handler. Pass nil to remove it. An invocation already in progress retains its handler.</summary>
 procedure SetPortLog(const Handler: TQJSLogEvent);
 /// <summary>Atomically replaces the process-wide Delphi fatal handler. Passing nil restores default fatal-event handling.</summary>
@@ -134,7 +147,19 @@ function PortIsInitialized: Boolean;
 implementation
 
 uses
+  {$IFDEF MSWINDOWS}
+  Winapi.Windows,
+  {$ELSE}
+  Posix.Dlfcn, Posix.Pthread, Posix.SysTime, Posix.Time,
+  {$ENDIF}
   QuickJS.Internal.Api;
+
+const
+  {$IFDEF MSWINDOWS}
+  FILETIME_UNIX_EPOCH = Int64(116444736000000000);
+  {$ELSE}
+  FE_DFL_ENV = Pointer(NativeInt(-1));
+  {$ENDIF}
 
 var
   OnLog: TQJSLogEvent;
@@ -143,45 +168,95 @@ var
   GInitialized: Boolean;
   GPortLock: TObject;
   GRuntimeCount: Integer;
+  {$IFDEF MSWINDOWS}
   GCrtModules: array[0..2] of HMODULE;
+  {$ELSE}
+  GCrtModules: array[0..1] of HMODULE;
+  {$ENDIF}
   GCrtModuleCount: Integer;
 
 // Non-nil only when this thread is executing the engine. Its address belongs
 // to the outermost active EnterEngine scope on this thread.
 threadvar
-  CurrentHostMXCSR: PCardinal;
+  CurrentHostFPState: PQJSFloatingPointState;
 
-procedure LoadThreadMXCSR(Value: PCardinal);
+function QuickJSThreadId: TThreadID;
+begin
+  {$IFDEF MSWINDOWS}
+  Result := GetCurrentThreadId;
+  {$ELSE}
+  Result := TThreadID(pthread_self);
+  {$ENDIF}
+end;
+
+{$IFDEF MSWINDOWS}
+procedure LoadThreadMXCSR(Value: PQJSFloatingPointState);
 asm
   {$IFDEF CPUX64} LDMXCSR [RCX].DWORD {$ELSE} LDMXCSR [EAX].DWORD {$ENDIF}
 end;
+{$ELSE}
+function fegetenv(Env: Pointer): Integer; cdecl; external 'libm.so' name 'fegetenv';
+function fesetenv(Env: Pointer): Integer; cdecl; external 'libm.so' name 'fesetenv';
+{$ENDIF}
 
-procedure TQJSFloatingPointScope.EnterEngine;
+procedure SaveFPState(out State: TQJSFloatingPointState);
+begin
+  {$IFDEF MSWINDOWS}
+  State := GetMXCSR;
+  {$ELSE}
+  fegetenv(@State.Environment);
+  State.ExceptionMask := FGetExceptMask;
+  {$ENDIF}
+end;
+
+procedure RestoreFPState(State: PQJSFloatingPointState);
+begin
+  {$IFDEF MSWINDOWS}
+  LoadThreadMXCSR(State);
+  {$ELSE}
+  fesetenv(@State^.Environment);
+  FSetExceptMask(State^.ExceptionMask);
+  {$ENDIF}
+end;
+
+procedure SetEngineFPState;
+{$IFDEF MSWINDOWS}
 const
   JSMXCSR: UInt32 = $1F80; // nearest even, gradual underflow, masked exceptions
+{$ENDIF}
 begin
-  FPreviousHost := CurrentHostMXCSR;
+  {$IFDEF MSWINDOWS}
+  // System.SetMXCSR changes the process-wide DefaultMXCSR.
+  LoadThreadMXCSR(@JSMXCSR);
+  {$ELSE}
+  fesetenv(FE_DFL_ENV);
+  FSetExceptMask(femALLEXCEPT);
+  {$ENDIF}
+end;
+
+procedure TQJSFloatingPointScope.EnterEngine;
+begin
+  FPreviousHost := CurrentHostFPState;
   FChanged := FPreviousHost = nil;
   if FChanged then
   begin
-    FSaved := GetMXCSR;
-    CurrentHostMXCSR := @FSaved;
-    // System.SetMXCSR changes the process-wide DefaultMXCSR.
-    LoadThreadMXCSR(@JSMXCSR);
+    SaveFPState(FSaved);
+    CurrentHostFPState := @FSaved;
+    SetEngineFPState;
   end;
 end;
 
 procedure TQJSFloatingPointScope.EnterHost;
 begin
-  FPreviousHost := CurrentHostMXCSR;
+  FPreviousHost := CurrentHostFPState;
   // Even Delphi-to-Delphi Work may change rounding inside shared.Execute.
   // Preserve its caller's bits until the entire transaction returns.
   FChanged := True;
-  FSaved := GetMXCSR;
+  SaveFPState(FSaved);
   if FPreviousHost <> nil then
   begin
-    CurrentHostMXCSR := nil;
-    LoadThreadMXCSR(FPreviousHost);
+    CurrentHostFPState := nil;
+    RestoreFPState(FPreviousHost);
   end;
 end;
 
@@ -189,8 +264,8 @@ procedure TQJSFloatingPointScope.Leave;
 begin
   if FChanged then
   begin
-    CurrentHostMXCSR := FPreviousHost;
-    LoadThreadMXCSR(@FSaved);
+    CurrentHostFPState := FPreviousHost;
+    RestoreFPState(@FSaved);
   end;
 end;
 
@@ -200,8 +275,12 @@ end;
 
 procedure EnsureCrtModules;
 const
+  {$IFDEF MSWINDOWS}
   CRT_DLLS: array[0..2] of PWideChar =
     ('ucrtbase.dll', 'msvcrt.dll', 'api-ms-win-crt-stdio-l1-1-0.dll');
+  {$ELSE}
+  CRT_DLLS: array[0..1] of PAnsiChar = ('libc.so.6', 'libm.so.6');
+  {$ENDIF}
 var
   i: Integer;
   h: HMODULE;
@@ -210,7 +289,11 @@ begin
     Exit;
   for i := 0 to High(CRT_DLLS) do
   begin
+    {$IFDEF MSWINDOWS}
     h := LoadLibraryW(CRT_DLLS[i]);
+    {$ELSE}
+    h := dlopen(CRT_DLLS[i], RTLD_NOW or RTLD_LOCAL);
+    {$ENDIF}
     if h <> 0 then
     begin
       GCrtModules[GCrtModuleCount] := h;
@@ -219,21 +302,27 @@ begin
   end;
 end;
 
-// ucrtbase has the C99 math set but exports vsnprintf only through the
-// api-set, msvcrt exports vsnprintf and the underscore spellings, so every
-// name is tried in all loaded CRT modules, with and without a leading '_'
 function CrtLookup(const Name: AnsiString): Pointer;
 var
   i: Integer;
+  {$IFDEF MSWINDOWS}
   underscored: AnsiString;
+  {$ENDIF}
 begin
+  {$IFDEF MSWINDOWS}
+  // Windows CRTs can export the same function with different spellings.
   underscored := '_' + Name;
+  {$ENDIF}
   for i := 0 to GCrtModuleCount - 1 do
   begin
+    {$IFDEF MSWINDOWS}
     Result := GetProcAddress(GCrtModules[i], PAnsiChar(Name));
     if Result <> nil then
       Exit;
     Result := GetProcAddress(GCrtModules[i], PAnsiChar(underscored));
+    {$ELSE}
+    Result := dlsym(GCrtModules[i], PAnsiChar(Name));
+    {$ENDIF}
     if Result <> nil then
       Exit;
   end;
@@ -403,6 +492,7 @@ end;
   clock
   --------------------------------------------------------------------------- }
 
+{$IFDEF MSWINDOWS}
 function HostNowUs(opaque: Pointer): Int64; cdecl;
 var
   ft: TFileTime;
@@ -447,6 +537,29 @@ begin
     Result := (localTicks - ticks) div 10000000;
   end;
 end;
+{$ELSE}
+function HostNowUs(opaque: Pointer): Int64; cdecl;
+var
+  tv: timeval;
+begin
+  if gettimeofday(tv, nil) = 0 then
+    Result := Int64(tv.tv_sec) * 1000000 + tv.tv_usec
+  else
+    Result := 0;
+end;
+
+function HostTzOffset(opaque: Pointer; unix_sec: Int64): Integer; cdecl;
+var
+  seconds: time_t;
+  localTime: tm;
+begin
+  seconds := unix_sec;
+  if localtime_r(seconds, localTime) <> nil then
+    Result := localTime.tm_gmtoff
+  else
+    Result := 0;
+end;
+{$ENDIF}
 
 { ---------------------------------------------------------------------------
   lifecycle
@@ -457,7 +570,9 @@ begin
   if GInitialized then
     Exit(True);
   EnsureCrtModules;
+  {$IFDEF MSWINDOWS}
   Pointer(@LocalTimeEx) := GetProcAddress(GetModuleHandle(kernel32), 'SystemTimeToTzSpecificLocalTimeEx');
+  {$ENDIF}
   FillChar(GHost, SizeOf(GHost), 0);
   GHost.abi_version := QJS_PORT_ABI_VERSION;
   GHost.alloc := HostAlloc;
@@ -521,7 +636,11 @@ begin
     while GCrtModuleCount > 0 do
     begin
       Dec(GCrtModuleCount);
+      {$IFDEF MSWINDOWS}
       FreeLibrary(GCrtModules[GCrtModuleCount]);
+      {$ELSE}
+      dlclose(GCrtModules[GCrtModuleCount]);
+      {$ENDIF}
     end;
   finally
     TMonitor.Exit(GPortLock);

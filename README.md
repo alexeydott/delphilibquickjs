@@ -1,6 +1,6 @@
 # QuickJS for Delphi
 
-DelphiLIBQuickJS embeds QuickJS in Win32 and Win64 applications. The Delphi API
+DelphiLIBQuickJS embeds QuickJS in Win32, Win64 and Linux x86-64 applications. The Delphi API
 provides reference-counted interfaces for evaluating JavaScript, registering host
 functions, exposing Delphi objects through RTTI and debugging scripts. The engine
 is linked statically into the executable. The engine is based on Bellard QuickJS
@@ -11,17 +11,20 @@ Each DelphiLIBQuickJS commit pins its exact engine revision in Git.
 
 ## Build
 
-### Prebuilt Windows objects
+### Prebuilt objects
 
-The checkout includes prebuilt `quickjs2.o` and `qjs_port.o` for both Windows
-targets. Download the ZIP from the
-[first_public_version release](https://github.com/alexeydott/delphilibquickjs/releases/tag/first_public_version),
-then extract it into the DelphiLIBQuickJS root and preserve the archive's `lib/` paths.
+The checkout includes `quickjs2.o` and `qjs_port.o` for each target.
 
-- Win32 uses `lib/win32/quickjs2.o` and `lib/win32/qjs_port.o`.
-- Win64 uses `lib/win64/quickjs2.o` and `lib/win64/qjs_port.o`.
+- Win32 uses x86 COFF objects in `lib/win32`.
+- Win64 uses x86-64 COFF objects in `lib/win64`.
+- Linux64 uses x86-64 ELF objects in `lib/linux64`.
+
+The earlier [first_public_version release](https://github.com/alexeydott/delphilibquickjs/releases/tag/first_public_version)
+includes a ZIP for Win32 and Win64.
 
 ### Build from source
+
+#### Windows
 
 Use Python 3.10 or later, MinGW-w64 GCC with 32-bit and 64-bit support, and Delphi
 with `dcc32.exe` and `dcc64.exe`. The GCC distributed with Strawberry Perl works
@@ -41,6 +44,25 @@ The toolchain, flags and input hashes are recorded in
 `build/report/build-report.json`. Bash users can pass the same options to
 `scripts/build.sh`.
 
+#### Linux x86-64
+
+Use Python 3.10 or later, GCC and GNU binutils on Linux x86-64 or in WSL.
+With the submodule initialized, run from the checkout root.
+
+```bash
+python3 scripts/build.py -a linux64 --repro
+```
+
+From Windows PowerShell, run the same command in the default WSL distribution.
+
+```powershell
+wsl.exe --exec python3 scripts/build.py -a linux64 --repro
+```
+
+The output is `lib/linux64/{quickjs2.o,qjs_port.o}`. The build report with
+compiler flags and SHA-256 hashes is `build/report/build-report-linux64.json`.
+Use the same GCC and binutils versions when comparing binary hashes.
+
 ### Reproducing and updating the engine
 
 Run `python scripts/sync_vendor.py --check` to verify the pinned revision and a
@@ -53,7 +75,9 @@ To integrate a release, start the fork's `delphi` branch at the tested pin and
 merge the desired Bellard commit. Reconcile the embedding hooks with the new
 engine API. In the fork run `make -j4 CONFIG_JSX=y CONFIG_DEBUGGER=y all` and
 `make CONFIG_JSX=y CONFIG_DEBUGGER=y test` on Linux. In the parent run
-`python scripts/build.py --repro` and `python scripts/test.py --skip-build`.
+`python scripts/build.py --repro` on Windows and
+`python3 scripts/build.py -a linux64 --repro` on Linux. Run the Delphi suites
+for all three targets before publishing.
 Push the tested engine commit first, then record it with `git add vendor/quickjs`
 and commit the gitlink in the parent.
 
@@ -64,11 +88,11 @@ use a versioned interchange format.
 ## Use from Delphi
 
 Add `src` to the project's unit search path and include `QuickJS` in the
-`uses` clause. The object paths in `src/quickjs.objects.inc` work directly for
-projects two directories below the binding root, such as `examples/simple`.
-For projects elsewhere, pass the absolute directory that contains the target
-platform's objects to the compiler's object search path (`-O` or `DCC_ObjPath`).
-See the [external build example](examples/debugger/).
+`uses` clause. Supply the absolute `lib/<target>` directory in the compiler's
+object search path (`-O` or `DCC_ObjPath`). Windows projects two directories
+below the binding root, such as `examples/simple`, can also use the relative
+paths in `src/quickjs.objects.inc`. Linux64 uses `dcclinux64.exe` with the
+Linux SDK library paths. See the [external debugger example](examples/debugger/).
 
 ```pascal
 uses System.SysUtils, QuickJS;
@@ -300,14 +324,18 @@ Writeln(Ctx.Eval('id.toString()').AsString);  // 18446744073709551615
 
 ## DyBase object storage
 
-Build the optional backend with the Visual Studio C++ x86/x64 build tools and
-a Windows SDK. Deploy the matching `lib/win32/dybase.dll` or `lib/win64/dybase.dll`
-beside the application executable. The DLL includes its C++ runtime. Applications
-using only the other QuickJS interfaces can ship just their EXE.
+Deploy the matching DyBase library beside the executable when the application
+uses `IJSStorage`. The Windows build uses the Visual Studio C++ tools and Windows
+SDK, and produces `lib/win32/dybase.dll` and `lib/win64/dybase.dll`. The DLL
+includes its C++ runtime. The Linux build uses GCC in Linux or WSL and produces
+`lib/linux64/libdybase.so`. The supplied binary requires glibc 2.34 or later,
+libstdc++ and libgcc_s.
 
 ```powershell
 python scripts/build_storage.py
 python scripts/test.py --skip-build -k storage
+wsl.exe --exec python3 scripts/build_storage.py -a linux64
+python scripts/test.py --skip-build -a linux64 -k storage
 ```
 
 Enable file access explicitly for each trusted context.
@@ -492,7 +520,7 @@ objects reachable through those bindings and affect `WeakRef` observations.
 The [standalone debugger example](examples/debugger/qjs_debugger.dpr) binds a
 point in `OnSource`, reads and writes a local in `OnStop`, then checks the
 result of the continued invocation. The [example build commands](examples/debugger/README.md)
-cover direct DCC and MSBuild for both architectures.
+cover direct DCC for all three targets and MSBuild for Windows.
 
 ## Tests
 
@@ -509,7 +537,7 @@ expectations and the commands for reproducing the full run.
 
 `test.py` searches the installed RAD Studio toolchains. Set `QJS_DCC32` and
 `QJS_DCC64` to compiler executable paths to select a particular installation.
-EXEs and DCUs go into `build/test/<arch>/`. A successful exit requires every
+Executables and DCUs go into `build/test/<arch>/`. A successful exit requires every
 selected suite to pass. The DUnitX build also emits XMLDoc to
 `build/test/<arch>/xmldoc/`. The runner checks the summaries of public types,
 members, record fields, overloads and enum values in every Delphi unit in
@@ -519,14 +547,26 @@ members, record fields, overloads and enum values in every Delphi unit in
 .\.venv\Scripts\python.exe scripts/check_xmldoc.py build/test/win64/xmldoc
 ```
 
+The Linux64 runner cross-compiles on Windows and executes the binaries in WSL.
+Set `QJS_DCCLINUX64` to select the compiler and `QJS_LINUX_LIBPATH` to the
+Windows paths of the Linux SDK's library directories, separated by semicolons.
+When the SDK requires a sysroot, set `QJS_LINUX_SYSROOT`. Set `QJS_WSL_DISTRO`
+to select a distribution other than the WSL default.
+
+```powershell
+$env:QJS_DCCLINUX64 = 'D:\Embarcadero RAD Studio\23.0\bin\dcclinux64.exe'
+$env:QJS_LINUX_LIBPATH = 'D:\SDKs\Linux\lib\x86_64-linux-gnu'
+.\.venv\Scripts\python.exe scripts/test.py -a linux64 --skip-build
+```
+
 - **Smoke** exercises the C ABI and native binding.
 - **DUnitX** exercises the interfaces, RTTI, debugger, host callbacks, modules,
   promise jobs and serialization. Thread tests cover both independent runtimes
   and concurrent updates to one shared counter.
 - **Storage** opens a separate database on each of four workers. A debugger
   watch edits a persistent record in a live frame. The script resumes and
-  commits, and a fresh context verifies the value on disk. Build both DyBase
-  DLLs with `scripts/build_storage.py` and include `storage` in the suite list
+  commits, and a fresh context verifies the value on disk. Build the matching
+  DyBase library with `scripts/build_storage.py` and include `storage` in the suite list
   to run these checks.
 - **Heap** runs in a separate process. Four workers stay alive across both
   measurements. After warm-up they complete 256 independent runtime lifecycles
@@ -582,19 +622,18 @@ instructions.
 | `src/QuickJS.Internal.*` | C ABI declarations, Delphi host, context, debugger and RTTI implementation |
 | `ports/qjs_port.c`, `ports/qjs_port.h` | Interface between the patched engine and the Delphi host |
 | `vendor/quickjs/` | QuickJS Git submodule pinned by the parent commit |
-| `lib/win32/`, `lib/win64/` | Linkable engine and port objects and the optional DyBASE DLL for each architecture |
+| `lib/win32/`, `lib/win64/`, `lib/linux64/` | Linkable engine and port objects and the optional DyBase library for each target |
 | `build/` | Intermediate files, test executables and build reports |
 
 The C99 engine and its C ABI adapters are partially linked into `quickjs2.o`. The
 port object, `qjs_port.o`, supplies the allocation and assertion hooks, libc
 wrappers and the `QjsPortHost` callback table. The Delphi host uses
 `GetMem`/`FreeMem`, supplies time, time zone, logging and fatal-error handling,
-and resolves CRT functions through `GetProcAddress` from the Windows CRT.
-Linking requires no additional CRT import libraries.
+and resolves CRT functions through `GetProcAddress` on Windows and `dlsym`
+from glibc and libm on Linux.
 
-The COFF objects support Windows Win32 and Win64. Match the object architecture
-to the Delphi target. All runtimes in a process use one port, and
+All runtimes in a process use one port, and
 `IJSPlatform.Initialize` is idempotent. The build enables native JSX and the
 line debugger. JavaScript has native BigInt, WeakRef and FinalizationRegistry.
-BigFloat, BigDecimal and Atomics are unavailable in the Windows embedding.
+BigFloat, BigDecimal and Atomics are unavailable in this embedding.
 The RTTI cache uses the native class finalizer to remove collected wrappers.

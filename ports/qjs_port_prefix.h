@@ -36,7 +36,7 @@ static inline int qjs_port_abs(int n) { return n < 0 ? -n : n; }
 #define malloc pas_malloc
 #define realloc pas_realloc
 #define free pas_free
-#define _msize pas_malloc_usable_size
+#define QJS_HOST_MALLOC_USABLE_SIZE pas_malloc_usable_size
 #define QJS_HOST_TIMEZONE qjs_port_timezone_minutes
 /* ---- formatted output ---------------------------------------------- */
 #undef printf
